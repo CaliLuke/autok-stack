@@ -44,7 +44,7 @@ func TestLifecycleShutdownRetainsPendingReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer next.process.stop(context.Background())
+	defer next.process.stop()
 	m.operations.track(next)
 	m.Update(restartResultMsg{key: "a", generation: 2, next: next, oldStopped: true})
 	if err := m.operations.waitAndStopPending(); err != nil {
@@ -75,7 +75,7 @@ func TestLifecycleFallbackStopsUndeliveredBootResult(t *testing.T) {
 	services, order, results, done := beginBootServices(ctx, tracker, []serviceConfig{cfg}, make(chan processExitMsg, 4), 1024)
 	<-done
 	result := <-results
-	defer result.state.process.stop(context.Background())
+	defer result.state.process.stop()
 	cancel()
 	if err := tracker.waitAndStopPending(); err != nil {
 		t.Fatal(err)
@@ -100,7 +100,7 @@ func TestLifecycleExitDoesNotWaitForDescendantLogEOF(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer state.process.stop(context.Background())
+	defer state.process.stop()
 	select {
 	case <-exits:
 		if len(registry.snapshot()) != 0 {

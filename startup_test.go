@@ -171,7 +171,7 @@ func TestBootGroupsComposeServicesByProject(t *testing.T) {
 	tempDir := t.TempDir()
 	countPath := filepath.Join(tempDir, "calls")
 	composeStub := filepath.Join(tempDir, "compose-stub")
-	script := "#!/bin/sh\nprintf x >> '" + countPath + "'\nprintf '%s\\n' '[{\"Service\":\"postgres\",\"State\":\"running\",\"Status\":\"Up\"},{\"Service\":\"typedb\",\"State\":\"running\",\"Status\":\"Up\"}]'\n"
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + countPath + "'\nprintf '%s\\n' '[{\"Service\":\"postgres\",\"State\":\"running\",\"Status\":\"Up\"},{\"Service\":\"typedb\",\"State\":\"running\",\"Status\":\"Up\"}]'\n"
 	if err := os.WriteFile(composeStub, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -195,8 +195,13 @@ func TestBootGroupsComposeServicesByProject(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(calls) != "x" {
-		t.Fatalf("compose calls = %q, want one", calls)
+	// One batched call covers the project; each service then checks only its
+	// own containers' readiness.
+	if batched := strings.Count(string(calls), "ps --format json postgres typedb"); batched != 1 {
+		t.Fatalf("batched project calls = %d, want one:\n%s", batched, calls)
+	}
+	if strings.Contains(string(calls), " up ") {
+		t.Fatalf("running containers were started again:\n%s", calls)
 	}
 }
 

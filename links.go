@@ -27,7 +27,7 @@ type visibleLink struct {
 type linkOpenedMsg struct{ err error }
 
 // Match complete URLs from the log against the actual terminal cells. Using
-// the final render accounts for borders, Unicode, and bottom-clipped views.
+// the final render accounts for borders, Unicode, and sanitized log text.
 // A URL truncated by the log panel must never open a different, partial URL.
 func (m model) visibleLinks() []visibleLink {
 	state := m.selectedState()
@@ -35,7 +35,7 @@ func (m model) visibleLinks() []visibleLink {
 		return nil
 	}
 	targets := make(map[string]string)
-	for _, raw := range logURLPattern.FindAllString(ansi.Strip(state.lastLogTail), -1) {
+	for _, raw := range logURLPattern.FindAllString(strings.Join(sanitizeLogText(state.lastLogTail), "\n"), -1) {
 		raw = trimURLPunctuation(raw)
 		if target := browserURL(raw); target != "" {
 			targets[raw] = target
@@ -44,10 +44,8 @@ func (m model) visibleLinks() []visibleLink {
 	if len(targets) == 0 {
 		return nil
 	}
+	// The frame never exceeds the terminal, so its rows are screen rows.
 	lines := strings.Split(ansi.Strip(m.View()), "\n")
-	if len(lines) > m.height {
-		lines = lines[len(lines)-m.height:]
-	}
 	var links []visibleLink
 	for y, line := range lines {
 		for _, span := range logURLPattern.FindAllStringIndex(line, -1) {

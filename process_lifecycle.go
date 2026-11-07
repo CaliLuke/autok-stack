@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -20,6 +19,10 @@ type serviceProcess struct {
 	pid     int
 	mu      sync.Mutex
 	stopped atomic.Bool
+	// exited closes once the exit watcher has closed the log, recorded the
+	// exit event, and released the registry record. startServiceContext always
+	// sets it; only hand-built test handles leave it nil.
+	exited chan struct{}
 }
 
 func (state *serviceState) retireStoppedProcess() {
@@ -29,16 +32,40 @@ func (state *serviceState) retireStoppedProcess() {
 	}
 }
 
-func (p *serviceProcess) stop(ctx context.Context) error {
+// exitBookkeepingTimeout bounds how long a stop waits for the exit watcher,
+// which only closes files and records the exit once the group is gone.
+const exitBookkeepingTimeout = 5 * time.Second
+
+// stop ends the process group with the full graceful period, then waits for
+// the exit watcher so the exit event and registry cleanup are not lost when
+// the supervisor exits right after shutdown. Stopping is cleanup, so it is
+// deliberately not cancellable: a canceled runtime must not turn a graceful
+// SIGTERM into an immediate SIGKILL.
+func (p *serviceProcess) stop() error {
 	if p == nil {
 		return nil
 	}
+	if err := p.stopGroup(); err != nil {
+		return err
+	}
+	if p.exited != nil {
+		select {
+		case <-p.exited:
+		case <-time.After(exitBookkeepingTimeout):
+		}
+	}
+	return nil
+}
+
+// stopGroup ends the process group without waiting for the exit watcher; the
+// watcher itself uses it.
+func (p *serviceProcess) stopGroup() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.stopped.Load() {
 		return nil
 	}
-	if err := stopProcessGroupContext(ctx, p.pid); err != nil {
+	if err := stopProcessGroup(p.pid); err != nil {
 		return err
 	}
 	p.stopped.Store(true)
@@ -132,7 +159,7 @@ func (t *operationTracker) waitAndStopPending() error {
 
 	var errs []error
 	for _, state := range states {
-		if err := state.process.stop(context.Background()); err != nil {
+		if err := state.process.stop(); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", state.config.Name, err))
 			t.track(state) // Retain failed cleanup for the terminal-error fallback.
 		}

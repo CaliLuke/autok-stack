@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -127,6 +128,26 @@ func TestUISnapshot(t *testing.T) {
 			m.services["postgres"].keptRunning = true
 			m.services["server"].stopping = true
 		}},
+		{name: "autok-wide", width: 140, height: 40, mutate: autokScene},
+		{name: "autok-medium", width: 100, height: 28, mutate: autokScene},
+		{name: "autok-short-band-hero", width: 120, height: 18, mutate: autokScene},
+		{name: "autok-short-single-footer", width: 100, height: 16, mutate: autokScene},
+		{name: "autok-too-short-compact", width: 120, height: 14, mutate: autokScene},
+		{name: "autok-narrow", width: 60, height: 24, mutate: func(m *model) {
+			autokScene(m)
+			m.selected = 6 // Design Storybook: the widest name
+		}},
+		{name: "autok-tabbed-log", width: 100, height: 28, mutate: func(m *model) {
+			autokScene(m)
+			m.selected = 2 // Logal
+		}},
+		{name: "autok-long-exit-error", width: 80, height: 24, mutate: func(m *model) {
+			autokScene(m)
+			m.selected = 3
+			m.services["server"].running = false
+			m.services["server"].exitErr = errors.Join(fmt.Errorf("readiness timeout after 5m0s"), fmt.Errorf("process exited: exit status 1"))
+			m.anyExited = true
+		}},
 		{name: "narrow-shutting-down", width: 70, height: 20, mutate: func(m *model) {
 			m.shuttingDown = true
 			m.shutdownPhase = "draining in-flight work"
@@ -196,6 +217,45 @@ func optionalScene(m *model) {
 		m.services[key] = &serviceState{config: cfg, inactive: true}
 	}
 	m.selected = len(m.order) - 1
+}
+
+// Real Vite output: SGR colors around URLs. A rune-based truncation used to cut
+// these escapes apart and let the remainder swallow the panel border.
+const viteLog = "[stack] started pid=4299 generation=1\n$ bun scripts/dev.mjs\n[dev] Local HTTPS enabled at https://localhost:3000\n" +
+	"\x1b[2m1:40:57 PM\x1b[22m \x1b[36m\x1b[1m[vite+]\x1b[22m\x1b[39m \x1b[90m\x1b[2m(client)\x1b[22m\x1b[39m Re-optimizing dependencies because vite config has changed\n\n" +
+	"  \x1b[34m\x1b[1mVITE+\x1b[22m v1.4.0\x1b[39m  \x1b[2mready in \x1b[0m\x1b[1m4454\x1b[22m\x1b[2m\x1b[0m ms\x1b[22m\n\n" +
+	"  \x1b[32m➜\x1b[39m  \x1b[1mLocal\x1b[22m:   \x1b[36mhttps://localhost:\x1b[1m3000\x1b[22m/\x1b[39m\n" +
+	"  \x1b[32m➜\x1b[39m  \x1b[1mNetwork\x1b[22m: \x1b[36mhttps://192.168.1.72:\x1b[1m3000\x1b[22m/\x1b[39m  \x1b[2men0\x1b[22m\n" +
+	"installing deps 10%\rinstalling deps 55%\rinstalling deps 100%"
+
+// Logal writes tab-separated fields; each tab spans up to eight cells.
+const logalLog = "2026-11-06T13:40:55.101-0800\tinfo\tcollector\tlistening\t{\"grpc\": \"127.0.0.1:4317\"}\n" +
+	"2026-11-06T13:40:55.102-0800\tinfo\tstore\topened\t{\"path\": \".tmp/dev-stack/logal-4318/otel.debug.sqlite\"}"
+
+// autokScene mirrors autok's stack.toml: nine services, two optional
+// storybooks, three-port Logal, and real log output with escapes and tabs.
+func autokScene(m *model) {
+	m.services["logal"].config.Ports = []string{"4317", "4318", "13133"}
+	m.services["logal"].lastLogTail = logalLog
+	m.services["frontend"].config.Ports = []string{"3000", "3002"}
+	m.services["frontend"].lastLogTail = viteLog
+	m.services["admin"].config.Ports = []string{"5173", "5174"}
+	m.services["server"].config.Command = []string{"./dev.sh"}
+	for _, s := range []struct{ key, name, port string }{{"storybook-app", "App Storybook", "6009"}, {"storybook-design", "Design Storybook", "6007"}} {
+		m.services[s.key] = &serviceState{
+			config: serviceConfig{
+				Key:         s.key,
+				Name:        s.name,
+				Ports:       []string{s.port},
+				LogFile:     "/Users/luca/code/autok/.tmp/dev-stack/" + s.key + ".log",
+				Command:     []string{"bun", "run", "storybook", "--port", s.port, "--ci", "--exact-port"},
+				ManualStart: true,
+			},
+			inactive: true,
+		}
+	}
+	m.order = []string{"postgres", "typedb", "logal", "server", "frontend", "storybook-app", "storybook-design", "auth", "admin"}
+	m.selected = 4
 }
 
 func newFakeModel() model {

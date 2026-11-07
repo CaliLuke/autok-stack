@@ -174,7 +174,7 @@ func TestComposeReadinessFailureMarksServiceUnavailable(t *testing.T) {
 		ComposeServices: []string{
 			"db",
 		},
-		ReadyURL: server.URL,
+		LiveURL: server.URL,
 	}}
 	m := testSupervisorModel(map[string]*serviceState{"db": state}, []string{"db"})
 	message := healthCheckCmd(m.runtimeCtx, m.operations, m.services)().(healthCheckMsg)

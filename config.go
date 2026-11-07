@@ -130,6 +130,13 @@ func loadConfig(start string) (*loadedConfig, error) {
 
 	services := make([]serviceConfig, 0, len(raw.Services))
 	seenKeys := make(map[string]struct{}, len(raw.Services))
+	// Each service owns its log: two capped writers on one file would trim and
+	// rotate each other's output. Compare case-insensitively (macOS default
+	// filesystems) and include each log's rotation target and stack's own files.
+	logOwners := map[string]string{
+		strings.ToLower(filepath.Join(logDir, "processes.json")):                  "the process registry",
+		strings.ToLower(filepath.Join(rootDir, ".tmp", "dev-stack", "stack.pid")): "the stack lock",
+	}
 	for i, s := range raw.Services {
 		cfg, err := buildServiceConfig(rootDir, logDir, s)
 		if err != nil {
@@ -139,6 +146,13 @@ func loadConfig(start string) (*loadedConfig, error) {
 			return nil, fmt.Errorf("service[%d]: duplicate key %q", i, cfg.Key)
 		}
 		seenKeys[cfg.Key] = struct{}{}
+		for _, path := range []string{cfg.LogFile, cfg.LogFile + ".previous"} {
+			if owner, shared := logOwners[strings.ToLower(path)]; shared {
+				return nil, fmt.Errorf("service[%d]: %s log_file %s collides with %s", i, cfg.Key, cfg.LogFile, owner)
+			}
+		}
+		logOwners[strings.ToLower(cfg.LogFile)] = cfg.Key
+		logOwners[strings.ToLower(cfg.LogFile+".previous")] = cfg.Key + " (rotated log)"
 		services = append(services, cfg)
 	}
 	if err := validateServiceDependencies(services); err != nil {
@@ -323,7 +337,7 @@ func validateHealthURL(field, rawURL string) error {
 func resolvePath(rootDir, p string) string {
 	if p == "~" || strings.HasPrefix(p, "~/") {
 		if home, err := os.UserHomeDir(); err == nil {
-			return filepath.Join(home, strings.TrimPrefix(p, "~/"))
+			return filepath.Join(home, strings.TrimPrefix(strings.TrimPrefix(p, "~"), "/"))
 		}
 	}
 	if filepath.IsAbs(p) {

@@ -77,9 +77,9 @@ log_file = "server.log"
 command = ["./dev.sh"]
 env = { API_PORT = "{{port}}" }              # optional service-specific environment
 depends_on = ["postgres"]                    # optional; dependency cycles are rejected
-readiness_timeout = "5s"                    # optional, default 5s
+readiness_timeout = "5s"                    # optional, default 5s; 30s for compose, covering health and ports
 ready_url = "http://localhost:8000/readyz"   # optional authoritative startup check
-live_url = "http://localhost:8000/livez"     # optional steady-state health check
+live_url = "http://localhost:8000/livez"     # optional; the only check that stops a live service
 auto_restart = false                        # optional, exp-backoff restart on crash
 autostart = true                            # optional, false keeps the service inactive at launch
 
@@ -135,8 +135,14 @@ is rejected because its broad `pkill -f` behavior cannot establish ownership.
 Services whose dependencies are ready start concurrently. A failed service only
 blocks entries that name it in `depends_on`; unrelated services continue booting
 and failures remain visible in the dashboard for manual restart. A `ready_url`
-is authoritative during startup when configured. Steady-state monitoring uses
-`live_url` when present, then falls back to `ready_url`, then all declared ports.
+is authoritative during startup when configured. Compose services are ready
+once their containers run and, when they declare a healthcheck, report healthy.
+An `unhealthy` or exited container fails at once. A container still reported
+as `starting` when `readiness_timeout` expires is accepted, since a long
+healthcheck interval can outlast any startup budget.
+Steady-state liveness uses only `live_url`: three consecutive failures stop
+the service, and `auto_restart` then brings it back. Without it, process exit is the liveness signal, so a dev server
+that closes its port while it rebuilds after a compile error is never killed.
 The dashboard renders immediately with `starting` rows while this work proceeds;
 compose services in the same project are started as one group. Shutdown follows
 the dependency graph in reverse and stops independent consumers concurrently.
@@ -146,7 +152,10 @@ the rest of the supervisor's checks.
 Quitting transitions the dashboard into a visible shutdown mode instead of
 closing the terminal UI immediately. Command services move through `stopping`
 and `stopped` states as their process groups receive SIGTERM (and, after the
-bounded grace period, SIGKILL). Compose services are labeled `kept`. The TUI
+10s grace period, SIGKILL). Every stop gets the full grace period, including
+services still starting when you quit, and their shutdown output stays in the
+log. SIGINT, SIGTERM, and SIGHUP (closing the terminal) all start this same
+shutdown. Compose services are labeled `kept`. The TUI
 exits only after shutdown finishes and the completed state has rendered; a
 second quit request hides progress and falls back to the same idempotent cleanup.
 

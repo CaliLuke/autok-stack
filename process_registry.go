@@ -159,7 +159,7 @@ func (r *processRegistry) writeLocked() error {
 
 // reapStale terminates only groups that still carry the exact random token
 // recorded by a prior stack instance. A reused PGID is never sufficient proof.
-func (r *processRegistry) reapStale(ctx context.Context) ([]string, error) {
+func (r *processRegistry) reapStale() ([]string, error) {
 	var warnings []string
 	for _, record := range r.snapshot() {
 		alive, owned, err := inspectProcessGroup(record)
@@ -179,7 +179,7 @@ func (r *processRegistry) reapStale(ctx context.Context) ([]string, error) {
 			}
 			continue
 		}
-		if err := stopProcessGroupContext(ctx, record.PGID); err != nil {
+		if err := stopProcessGroup(record.PGID); err != nil {
 			return warnings, fmt.Errorf("stop stale %s process group %d: %w", record.Key, record.PGID, err)
 		}
 		_ = appendSupervisorEvent(record.LogFile, "recovered stale process group pgid=%d started_at=%s after an unclean supervisor exit", record.PGID, record.StartedAt.Format(time.RFC3339Nano))
@@ -190,7 +190,9 @@ func (r *processRegistry) reapStale(ctx context.Context) ([]string, error) {
 	return warnings, nil
 }
 
-func (r *processRegistry) reclaimOwnedPID(ctx context.Context, pid int) (bool, error) {
+// reclaimOwnedPID stops the token-verified group that holds pid when it was
+// recorded for service key, reporting whether the port owner is gone.
+func (r *processRegistry) reclaimOwnedPID(key string, pid int) (bool, error) {
 	pgid, err := syscall.Getpgid(pid)
 	if errors.Is(err, syscall.ESRCH) {
 		return true, nil
@@ -199,7 +201,9 @@ func (r *processRegistry) reclaimOwnedPID(ctx context.Context, pid int) (bool, e
 		return false, err
 	}
 	for _, record := range r.snapshot() {
-		if record.PGID != pgid {
+		// Only this service's own earlier generation may be reclaimed. A live
+		// sibling that holds the port is contention, never a stop target.
+		if record.PGID != pgid || record.Key != key {
 			continue
 		}
 		alive, owned, err := inspectProcessGroup(record)
@@ -212,7 +216,7 @@ func (r *processRegistry) reclaimOwnedPID(ctx context.Context, pid int) (bool, e
 		if !owned {
 			return false, nil
 		}
-		if err := stopProcessGroupContext(ctx, record.PGID); err != nil {
+		if err := stopProcessGroup(record.PGID); err != nil {
 			return false, err
 		}
 		if err := r.removeIfMatch(record.Key, record.PID, record.Token); err != nil {
@@ -306,7 +310,7 @@ func ensurePortsAvailable(ctx context.Context, cfg serviceConfig) error {
 			continue
 		}
 		seenPIDs[owner.pid] = struct{}{}
-		owned, err := cfg.registry.reclaimOwnedPID(ctx, owner.pid)
+		owned, err := cfg.registry.reclaimOwnedPID(cfg.Key, owner.pid)
 		if err != nil {
 			return fmt.Errorf("reclaim stack-owned listener pid %d: %w", owner.pid, err)
 		}

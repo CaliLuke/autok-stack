@@ -8,7 +8,9 @@ This file is for agents working on the autok-stack code. See [`README.md`](./REA
 
 | Path | Role |
 |---|---|
-| `main.go` | Entry point, `model` struct, all TUI rendering (`renderHero`, `renderServiceList`, `renderFocusLine`, `renderLogPanel`, `renderCompactFallback`), styles, process management, podman-compose handling, singleton lock. Single file (~1500 LOC) — kept whole because rendering and process layers share the same `model` state. |
+| `main.go` | Entry point, `model` struct, all TUI rendering (`frame`, `renderDashboard`, `renderHero`, `serviceListRows`, `renderFocusLine`, `renderLogPanel`, `renderCompactFallback`), styles, process management, podman-compose handling, singleton lock. |
+| `logtext.go` | Log text sanitization for display and the shared log-tail length. |
+| `layout_test.go` | Frame-fit, height-degradation, background-continuity, and sanitization invariants. |
 | `process_registry.go` | Token-verified process ownership, stale-group recovery, safe port-conflict inspection, and supervisor log events. |
 | `config.go` | TOML schema (`fileConfig`, `stackBlock`, `serviceBlock`), `loadConfig(start)` which walks up from `start` to find `stack.toml`, conversion to `[]serviceConfig`. |
 | `snapshot_test.go` | UI snapshot harness for headless polish. Driven by the `tui-snapshot-iteration` skill. |
@@ -45,8 +47,8 @@ rendered string of `model.View()` rather than runtime process behavior.
 
 Two places carry the glyph/label switch — keep them in sync:
 
-- `statusChip(state, width)` in `main.go` — the dashboard chip
-- `renderCompactFallback()` in `main.go` — the <60×12 fallback view
+- `statusChip(state, width, selected)` in `main.go` — the dashboard chip
+- `compactStatus(state, frame)` in `main.go` — the compact fallback view's plain-text status
 
 After the code edit, add or amend a scene in `snapshot_test.go` that exercises the new state (set the relevant `state.*` fields on a fake service in `newFakeModel()`), then `go test -run TestUISnapshot -v` and read `.tmp/snapshots/`.
 
@@ -58,6 +60,14 @@ After the code edit, add or amend a scene in `snapshot_test.go` that exercises t
 4. Consume wherever needed in `main.go`.
 
 If the field affects layout or a chip's appearance, also extend the snapshot test.
+
+### Layout contract
+
+- `frame()` is the only source of screen geometry. `View` draws its lines and mouse hit testing (`serviceAt`) reads its `rows`, so never recompute row positions elsewhere.
+- A frame never exceeds the terminal: the dashboard fills it exactly, and when rows run out it drops to the one-line hero band, then a single-row footer, then `renderCompactFallback`. `TestFramesFitTerminal` checks the dashboard and the full-size info screen against the *unclipped* layout, so the final clip in `frame()` must never be what keeps them in bounds. The plain-text compact view, the frozen text-selection frame, and a tiny info screen rely on that clip by design.
+- lipgloss `Width` excludes borders and margins: a bordered box `width` cells wide gets `Width(width - style.GetHorizontalBorderSize())`.
+- Log text goes through `sanitizeLogText` (escapes stripped, tabs expanded, and only the text after a line's last carriage return kept, i.e. the final redraw of a progress line) and is measured with `truncateText`/`padCell`, which count terminal cells, not runes.
+- An inner style's reset clears an outer background. Tinted surfaces (hero, list header, selected row) give every segment and gap its own background; `TestTintedSurfacesHaveNoBackgroundGaps` guards this.
 
 ### Polishing the UI
 

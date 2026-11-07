@@ -99,8 +99,8 @@ func TestComposeHealthFailureRendersUnavailable(t *testing.T) {
 
 	updated, _ := m.Update(healthCheckMsg{results: []serviceHealthResult{{key: "db", running: true, err: errors.New("not ready")}}})
 	m = updated.(model)
-	if m.services["db"].running || !strings.Contains(m.statusChip(m.services["db"], 9), "exit") {
-		t.Fatalf("unready compose service rendered healthy: running=%v chip=%q", m.services["db"].running, m.statusChip(m.services["db"], 9))
+	if m.services["db"].running || !strings.Contains(m.statusChip(m.services["db"], 9, false), "exit") {
+		t.Fatalf("unready compose service rendered healthy: running=%v chip=%q", m.services["db"].running, m.statusChip(m.services["db"], 9, false))
 	}
 }
 

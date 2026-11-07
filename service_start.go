@@ -105,7 +105,7 @@ func (m model) startServiceCmd(state *serviceState) tea.Cmd {
 	cfg, previous, generation := state.config, state.process, state.generation+1
 	return m.operations.command(func() tea.Msg {
 		result := restartResultMsg{key: cfg.Key, generation: generation, oldStopped: previous == nil}
-		if err := previous.stop(m.runtimeCtx); err != nil {
+		if err := previous.stop(); err != nil {
 			result.err = err
 			return result
 		}

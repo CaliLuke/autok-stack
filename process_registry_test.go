@@ -56,7 +56,7 @@ func TestRegistryRecoversTokenVerifiedGroupAfterSupervisorLoss(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	warnings, err := recovered.reapStale(context.Background())
+	warnings, err := recovered.reapStale()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func TestRegistryNeverKillsReusedProcessGroupWithoutToken(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	warnings, err := registry.reapStale(context.Background())
+	warnings, err := registry.reapStale()
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -112,7 +112,7 @@ func TestOptionalServicesStayInactiveAndHealthyAcrossLaunches(t *testing.T) {
 	if _, err := os.Stat(storybook.LogFile); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("inactive service wrote logs: %v", err)
 	}
-	if !strings.Contains(stripANSI(m.renderHero(100)), "1/1 live") {
+	if !strings.Contains(stripANSI(m.renderHero(100, true)), "1/1 live") {
 		t.Fatal("inactive services lowered the live count")
 	}
 	runStartCommands(t, &m, pressStart(t, &m, "storybook"))
@@ -197,7 +197,7 @@ func TestStartFailureIsVisibleAndRetriesDependencies(t *testing.T) {
 	if err := m.services["storybook"].exitErr; err == nil || !strings.Contains(err.Error(), "dependency") {
 		t.Fatalf("dependency failure missing: %v", err)
 	}
-	if !strings.Contains(stripANSI(m.renderFooter(100)), "s retry start") {
+	if !strings.Contains(stripANSI(m.renderFooter(100, true)), "s retry start") {
 		t.Fatal("retry action is not discoverable")
 	}
 	ready.Store(true)
@@ -218,7 +218,7 @@ func TestOptionalServiceRestartsOnlyAfterRequest(t *testing.T) {
 	}
 	runStartCommands(t, &m, pressStart(t, &m, cfg.Key))
 	old := m.services[cfg.Key].generation
-	if err := m.services[cfg.Key].process.stop(context.Background()); err != nil {
+	if err := m.services[cfg.Key].process.stop(); err != nil {
 		t.Fatal(err)
 	}
 	select {

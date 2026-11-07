@@ -160,8 +160,14 @@ var spinnerFrames = []rune{'⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧
 var composeProjectLocks sync.Map
 
 const (
-	composeCommandTimeout = 15 * time.Second
-	composeStatusTimeout  = 5 * time.Second
+	// composeMutationTimeout bounds up/restart, which can include image pulls
+	// on a fresh machine; cancellation still stops them at once.
+	composeMutationTimeout = 10 * time.Minute
+	// composeReadyTimeout is the default readiness budget for compose services.
+	// It covers a 10s healthcheck interval; a container whose healthcheck is
+	// slower is accepted at the deadline once it runs and is not unhealthy.
+	composeReadyTimeout  = 30 * time.Second
+	composeStatusTimeout = 5 * time.Second
 )
 
 type composeProjectLock struct {
@@ -194,14 +200,19 @@ type palette struct {
 }
 
 type styles struct {
-	app            lipgloss.Style
-	heroHealthy    lipgloss.Style
-	heroDegraded   lipgloss.Style
+	app          lipgloss.Style
+	heroHealthy  lipgloss.Style
+	heroDegraded lipgloss.Style
+	// heroBand is the borderless one-line hero used when rows are scarce.
+	heroBand lipgloss.Style
+	// Hero segments carry the hero background so their resets leave no gaps.
 	heroTitle      lipgloss.Style
+	heroValue      lipgloss.Style
+	heroMuted      lipgloss.Style
+	heroFill       lipgloss.Style
 	listHeader     lipgloss.Style
 	listSelected   lipgloss.Style
 	selectedAccent lipgloss.Style
-	kpiValue       lipgloss.Style
 	muted          lipgloss.Style
 	// Row chips: fg-colored glyph + label, no background pill.
 	chipUp     lipgloss.Style
@@ -319,7 +330,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "failed to open process registry: %v\n", err)
 		os.Exit(1)
 	}
-	warnings, err := registry.reapStale(context.Background())
+	warnings, err := registry.reapStale()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to recover stale processes: %v\n", err)
 		os.Exit(1)
@@ -333,9 +344,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
 	exitCh := make(chan processExitMsg, len(cfg.services)*2)
 	for i := range cfg.services {
 		cfg.services[i].ComposeCommand = cfg.composeCommand
@@ -364,21 +372,13 @@ func main() {
 		bootDone:      bootDone,
 	}
 
-	program := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion())
-	programDone := make(chan struct{})
-	go func() {
-		for {
-			select {
-			case <-sigCh:
-				program.Send(shutdownMsg{})
-			case <-programDone:
-				return
-			}
-		}
-	}()
+	// Keep signals captured through the fallback cleanup below: once the TUI
+	// has exited, a second Ctrl-C or a closed terminal must not kill the
+	// supervisor halfway through stopping services. Sends then become no-ops.
+	program, stopSignals := startProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion())
+	defer stopSignals()
 
 	finalModel, err := program.Run()
-	close(programDone)
 	cancelRuntime()
 	<-bootDone
 	pendingErr := operations.waitAndStopPending()
@@ -403,6 +403,42 @@ func main() {
 		os.Exit(1)
 	} else if ok && fm.interrupted {
 		os.Exit(130)
+	}
+}
+
+// startProgram builds the dashboard program with the supervisor owning signal
+// handling: Bubble Tea's own handler would turn SIGTERM into an immediate quit
+// that skips the visible shutdown. Call the returned function to stop
+// forwarding signals.
+func startProgram(m tea.Model, options ...tea.ProgramOption) (*tea.Program, func()) {
+	program := tea.NewProgram(m, append(options, tea.WithoutSignalHandler())...)
+	return program, forwardShutdownSignals(program.Send)
+}
+
+// shutdownSignals request the graceful, visible shutdown. SIGHUP is included
+// so closing the terminal stops services instead of killing the supervisor
+// outright and leaving them running on their ports.
+var shutdownSignals = []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP}
+
+// forwardShutdownSignals delivers each shutdown signal to send as a
+// shutdownMsg until the returned stop function is called.
+func forwardShutdownSignals(send func(tea.Msg)) func() {
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, shutdownSignals...)
+	done := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-signals:
+				send(shutdownMsg{})
+			case <-done:
+				return
+			}
+		}
+	}()
+	return func() {
+		signal.Stop(signals)
+		close(done)
 	}
 }
 
@@ -773,22 +809,22 @@ func bootService(ctx context.Context, cfg serviceConfig, exitCh chan<- processEx
 func finishBootService(ctx context.Context, cfg serviceConfig, state *serviceState) (*serviceState, error) {
 	cfg = state.config
 	if !cfg.isComposeService() {
-		state.lastLogTail = readLogTail(cfg.LogFile, 18)
+		state.lastLogTail = readLogTail(cfg.LogFile, logTailLines)
 	}
-	if err := waitForReadinessContext(ctx, cfg); err != nil {
+	if err := waitForServiceReadiness(ctx, cfg); err != nil {
 		bootErr := fmt.Errorf("readiness: %w", err)
 		if !cfg.isComposeService() {
-			if stopErr := state.process.stop(ctx); stopErr != nil {
+			if stopErr := state.process.stop(); stopErr != nil {
 				bootErr = errors.Join(bootErr, stopErr)
 				state.running = false
 				state.exitErr = bootErr
 				state.stoppedAt = time.Now()
-				state.lastLogTail = readLogTail(cfg.LogFile, 18)
+				state.lastLogTail = readLogTail(cfg.LogFile, logTailLines)
 				return state, bootErr
 			}
 		}
 		failed := failedServiceState(cfg, bootErr)
-		failed.lastLogTail = readLogTail(cfg.LogFile, 18)
+		failed.lastLogTail = readLogTail(cfg.LogFile, logTailLines)
 		if failed.lastLogTail == "" {
 			failed.lastLogTail = bootErr.Error()
 		}
@@ -878,7 +914,7 @@ func startServiceContext(ctx context.Context, cfg serviceConfig, exitCh chan<- p
 	}
 	_, _ = fmt.Fprintf(logFile, "[stack] started pid=%d generation=%d at=%s\n", cmd.Process.Pid, generation, time.Now().Format(time.RFC3339Nano))
 
-	process := &serviceProcess{pid: cmd.Process.Pid}
+	process := &serviceProcess{pid: cmd.Process.Pid, exited: make(chan struct{})}
 	state := &serviceState{
 		config:     cfg,
 		process:    process,
@@ -891,7 +927,7 @@ func startServiceContext(ctx context.Context, cfg serviceConfig, exitCh chan<- p
 	go func(key, token string, child *exec.Cmd, file *cappedLogWriter, generation uint64) {
 		err := child.Wait()
 		// WaitDelay guarantees inherited output pipes cannot postpone cleanup.
-		cleanupErr := process.stop(context.Background())
+		cleanupErr := process.stopGroup()
 		err = errors.Join(err, cleanupErr)
 		if closeErr := file.Close(); closeErr != nil && err == nil {
 			err = closeErr
@@ -906,6 +942,7 @@ func startServiceContext(ctx context.Context, cfg serviceConfig, exitCh chan<- p
 				_ = appendSupervisorEvent(cfg.LogFile, "process cleanup failed pid=%d generation=%d error=%q", child.Process.Pid, generation, cleanupErr.Error())
 			}
 		}
+		close(process.exited)
 		exitCh <- processExitMsg{key: key, pid: child.Process.Pid, generation: generation, err: err}
 	}(cfg.Key, ownerToken, cmd, logFile, generation)
 
@@ -913,35 +950,66 @@ func startServiceContext(ctx context.Context, cfg serviceConfig, exitCh chan<- p
 }
 
 // runServiceWrapper keeps a stack-owned, token-identifiable process as the
-// group leader while the configured command runs as its child. Both receive
-// group signals, and the wrapper mirrors the command's exit status.
+// group leader while the configured command runs as its child. Group signals
+// reach both. The wrapper ignores the termination signals so it outlives the
+// service's graceful shutdown: if it died first, the supervisor would stop
+// draining the log pipe and the service would be killed by SIGPIPE on its next
+// write. SIGKILL escalation still ends both. The wrapper mirrors the
+// command's exit status, including death by signal.
 func runServiceWrapper(command []string) int {
 	if len(command) == 0 {
 		fmt.Fprintln(os.Stderr, "stack service wrapper: missing command")
 		return 127
 	}
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, wrapperForwardedSignals...)
 	child := exec.Command(command[0], command[1:]...)
 	child.Stdin = os.Stdin
 	child.Stdout = os.Stdout
 	child.Stderr = os.Stderr
-	if err := child.Run(); err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			return exitErr.ExitCode()
-		}
+	err := child.Run()
+	signal.Stop(signals)
+	if err == nil {
+		return 0
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
 		fmt.Fprintf(os.Stderr, "stack service wrapper: %v\n", err)
 		return 127
 	}
-	return 0
+	status, ok := exitErr.Sys().(syscall.WaitStatus)
+	if !ok || !status.Signaled() {
+		return exitErr.ExitCode()
+	}
+	// Re-raise signals whose default Go action is death by that signal, so the
+	// supervisor reports "signal: killed" rather than an opaque exit code.
+	sig := status.Signal()
+	switch sig {
+	case syscall.SIGKILL, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP:
+		signal.Reset(sig)
+		if err := syscall.Kill(os.Getpid(), sig); err == nil {
+			time.Sleep(time.Second)
+		}
+	}
+	// Shell convention for signals Go cannot re-raise as a plain death.
+	return 128 + int(sig)
 }
 
+// wrapperForwardedSignals reach the wrapper as group leader; the service
+// receives them directly, so the wrapper only needs to survive them.
+var wrapperForwardedSignals = []os.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT}
+
+// startComposeServiceContext brings the containers up without waiting for
+// their health; each service waits for its own containers in
+// finishBootService, so one slow healthcheck never delays a sibling.
 func startComposeServiceContext(ctx context.Context, cfg serviceConfig) (*serviceState, error) {
 	unlock, err := lockComposeProjectContext(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
-	defer unlock()
-	if err := ensureComposeServicesUpContext(ctx, cfg); err != nil {
+	err = startComposeServicesLocked(ctx, cfg)
+	unlock()
+	if err != nil {
 		return nil, err
 	}
 
@@ -1007,7 +1075,7 @@ func beginShutdownServices(services map[string]*serviceState, order []string, in
 			for _, key := range layer {
 				state := services[key]
 				go func(key string, state *serviceState) {
-					err := state.process.stop(context.Background())
+					err := state.process.stop()
 					if err != nil {
 						err = fmt.Errorf("%s: %w", state.config.Name, err)
 					}
@@ -1103,11 +1171,9 @@ func shutdownServiceLayers(services map[string]*serviceState, order []string) []
 	return layers
 }
 
+// stopProcessGroup sends SIGTERM, waits out the graceful period, and only
+// then escalates to SIGKILL.
 func stopProcessGroup(pid int) error {
-	return stopProcessGroupContext(context.Background(), pid)
-}
-
-func stopProcessGroupContext(ctx context.Context, pid int) error {
 	if pid <= 0 {
 		return nil
 	}
@@ -1123,9 +1189,7 @@ func stopProcessGroupContext(ctx context.Context, pid int) error {
 			waitForPIDReap(pid, 500*time.Millisecond)
 			return nil
 		}
-		if err := waitForPoll(ctx, 100*time.Millisecond); err != nil {
-			break
-		}
+		time.Sleep(100 * time.Millisecond)
 	}
 
 	if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
@@ -1137,8 +1201,6 @@ func stopProcessGroupContext(ctx context.Context, pid int) error {
 			waitForPIDReap(pid, 500*time.Millisecond)
 			return nil
 		}
-		// Cleanup must finish even after cancellation, so use a short bounded
-		// background wait after escalating to SIGKILL.
 		time.Sleep(100 * time.Millisecond)
 	}
 	return fmt.Errorf("process group %d did not exit after SIGKILL", pid)
@@ -1161,17 +1223,24 @@ func waitForReadiness(cfg serviceConfig) error {
 }
 
 func waitForReadinessContext(ctx context.Context, cfg serviceConfig) error {
+	timeout := cfg.ReadinessTimeout
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	return waitForReadinessUntil(ctx, cfg, time.Now().Add(timeout), timeout)
+}
+
+// waitForReadinessUntil polls the ready URL, or else every port, until
+// deadline. Errors report budget, the configured readiness_timeout, rather
+// than whatever part of it was left for this phase.
+func waitForReadinessUntil(ctx context.Context, cfg serviceConfig, deadline time.Time, budget time.Duration) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if cfg.ReadyURL == "" && len(cfg.Ports) == 0 {
 		return nil
 	}
-	timeout := cfg.ReadinessTimeout
-	if timeout <= 0 {
-		timeout = 5 * time.Second
-	}
-	deadline := time.Now().Add(timeout)
+	timeout := budget
 	if cfg.ReadyURL != "" {
 		client := &http.Client{Timeout: 500 * time.Millisecond}
 		for time.Now().Before(deadline) {
@@ -1255,26 +1324,16 @@ func checkHealthURLContext(ctx context.Context, rawURL string) error {
 	return nil
 }
 
+// checkServiceHealthOnce is the steady-state liveness probe. Only an explicit
+// live_url can fail it: readiness endpoints and ports legitimately go away
+// while a dev server rebuilds, and treating that as death would kill a
+// hot-reloader whenever a compile error lasts a few seconds. Without
+// live_url, process exit (or container state) is the liveness signal.
 func checkServiceHealthOnce(ctx context.Context, cfg serviceConfig) error {
-	// Readiness is the startup gate; liveness is the authoritative steady-state
-	// signal when one is configured. Falling back to readiness keeps older
-	// configs monitored without forcing them to declare both endpoints.
-	if cfg.LiveURL != "" {
-		return checkHealthURLContext(ctx, cfg.LiveURL)
+	if cfg.LiveURL == "" {
+		return nil
 	}
-	if cfg.ReadyURL != "" {
-		return checkHealthURLContext(ctx, cfg.ReadyURL)
-	}
-	for _, port := range cfg.Ports {
-		address := net.JoinHostPort("127.0.0.1", port)
-		dialer := net.Dialer{Timeout: 250 * time.Millisecond}
-		connection, err := dialer.DialContext(ctx, "tcp", address)
-		if err != nil {
-			return fmt.Errorf("port %s: %w", port, err)
-		}
-		_ = connection.Close()
-	}
-	return nil
+	return checkHealthURLContext(ctx, cfg.LiveURL)
 }
 
 func (cfg serviceConfig) isComposeService() bool {
@@ -1318,7 +1377,9 @@ func (cfg serviceConfig) commandText() string {
 	return strings.Join(cfg.Command, " ")
 }
 
-func ensureComposeServicesUpContext(ctx context.Context, cfg serviceConfig) error {
+// startComposeServicesLocked runs `up -d` unless the containers already run.
+// The caller holds the project lock; readiness is awaited separately.
+func startComposeServicesLocked(ctx context.Context, cfg serviceConfig) error {
 	statuses, err := readComposeStatusesContext(ctx, cfg)
 	if err != nil {
 		return err
@@ -1326,30 +1387,71 @@ func ensureComposeServicesUpContext(ctx context.Context, cfg serviceConfig) erro
 	if composeServicesRunning(cfg, statuses) {
 		return nil
 	}
-
 	args := append(cfg.composeBaseArgs(), append([]string{"up", "-d"}, cfg.ComposeServices...)...)
-	commandCtx, cancel := context.WithTimeout(ctx, composeCommandTimeout)
-	cmd := cfg.composeCommandContext(commandCtx, args...)
-	if output, err := cmd.CombinedOutput(); err != nil {
-		cancel()
+	commandCtx, cancel := context.WithTimeout(ctx, composeMutationTimeout)
+	defer cancel()
+	if output, err := cfg.composeCommandContext(commandCtx, args...).CombinedOutput(); err != nil {
 		return fmt.Errorf("start compose services: %w%s", err, formatCommandOutput(output))
 	}
-	cancel()
+	return nil
+}
 
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		statuses, err = readComposeStatusesContext(ctx, cfg)
-		if err == nil && composeServicesRunning(cfg, statuses) {
+// waitForServiceReadiness gates startup and restart. Compose containers must
+// first be ready, then the ports or URL; both phases share one readiness
+// budget, so readiness_timeout bounds the whole wait.
+func waitForServiceReadiness(ctx context.Context, cfg serviceConfig) error {
+	if !cfg.isComposeService() {
+		return waitForReadinessContext(ctx, cfg)
+	}
+	timeout := cfg.ReadinessTimeout
+	if timeout <= 0 {
+		timeout = composeReadyTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	if err := waitForComposeServicesReady(ctx, cfg, deadline, timeout); err != nil {
+		return err
+	}
+	// Published ports accept as soon as containers run, so a short floor
+	// suffices when the health wait used the whole budget.
+	return waitForReadinessUntil(ctx, cfg, later(deadline, time.Now().Add(time.Second)), timeout)
+}
+
+// later returns the later of two instants.
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+// waitForComposeServicesReady waits until every container is running and,
+// when it declares a healthcheck, healthy. An unhealthy, exited, or dead
+// container fails at once. A healthcheck with a long interval can report
+// "starting" past any reasonable budget, so at the deadline a container that
+// is running and not unhealthy is accepted; Docker has not judged it failing.
+// The final status read may finish up to composeStatusTimeout after deadline.
+func waitForComposeServicesReady(ctx context.Context, cfg serviceConfig, deadline time.Time, timeout time.Duration) error {
+	for {
+		statuses, err := readComposeStatusesContext(ctx, cfg)
+		if err == nil && composeServicesReady(cfg, statuses) {
 			return nil
 		}
-		if err := waitForPoll(ctx, 200*time.Millisecond); err != nil {
+		if err == nil && composeServicesFailed(cfg, statuses) {
+			return fmt.Errorf("compose services failed: %s", singleLine(composeStatusSummary(cfg, statuses)))
+		}
+		if !time.Now().Before(deadline) {
+			if err != nil {
+				return err
+			}
+			if composeServicesRunning(cfg, statuses) {
+				return nil
+			}
+			return fmt.Errorf("compose services did not become ready within %s: %s", timeout, singleLine(composeStatusSummary(cfg, statuses)))
+		}
+		if err := waitForPoll(ctx, min(500*time.Millisecond, time.Until(deadline))); err != nil {
 			return err
 		}
 	}
-	if err != nil {
-		return err
-	}
-	return fmt.Errorf("compose services did not reach running state within 10s")
 }
 
 func restartComposeServicesContext(ctx context.Context, cfg serviceConfig) error {
@@ -1357,15 +1459,17 @@ func restartComposeServicesContext(ctx context.Context, cfg serviceConfig) error
 	if err != nil {
 		return err
 	}
-	defer unlock()
 	args := append(cfg.composeBaseArgs(), append([]string{"restart"}, cfg.ComposeServices...)...)
-	commandCtx, cancel := context.WithTimeout(ctx, composeCommandTimeout)
-	defer cancel()
-	cmd := cfg.composeCommandContext(commandCtx, args...)
-	if output, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("restart compose services: %w%s", err, formatCommandOutput(output))
+	commandCtx, cancel := context.WithTimeout(ctx, composeMutationTimeout)
+	output, err := cfg.composeCommandContext(commandCtx, args...).CombinedOutput()
+	cancel()
+	if err == nil {
+		err = startComposeServicesLocked(ctx, cfg)
+	} else {
+		err = fmt.Errorf("restart compose services: %w%s", err, formatCommandOutput(output))
 	}
-	return ensureComposeServicesUpContext(ctx, cfg)
+	unlock()
+	return err
 }
 
 func readComposeStatusesContext(ctx context.Context, cfg serviceConfig) ([]composeServiceStatus, error) {
@@ -1408,26 +1512,53 @@ func readComposeStatusesContext(ctx context.Context, cfg serviceConfig) ([]compo
 	return statuses, nil
 }
 
+// composeServicesRunning reports whether every container is up and not
+// failing its healthcheck. A container still in its start period counts as
+// running, so steady-state checks do not flap during a container restart.
 func composeServicesRunning(cfg serviceConfig, statuses []composeServiceStatus) bool {
-	if len(statuses) < len(cfg.ComposeServices) {
-		return false
-	}
+	return composeServicesAll(cfg, statuses, func(status composeServiceStatus) bool {
+		return !strings.EqualFold(status.Health, "unhealthy")
+	})
+}
 
+// composeServicesReady reports whether every container is up and, when it
+// declares a healthcheck, healthy.
+func composeServicesReady(cfg serviceConfig, statuses []composeServiceStatus) bool {
+	return composeServicesAll(cfg, statuses, func(status composeServiceStatus) bool {
+		return status.Health == "" || strings.EqualFold(status.Health, "healthy")
+	})
+}
+
+// composeServicesFailed reports whether any container has stopped or failed
+// its healthcheck, so waiting longer cannot make it ready.
+func composeServicesFailed(cfg serviceConfig, statuses []composeServiceStatus) bool {
 	byService := make(map[string]composeServiceStatus, len(statuses))
 	for _, status := range statuses {
 		byService[status.Service] = status
 	}
-
 	for _, service := range cfg.ComposeServices {
 		status, ok := byService[service]
 		if !ok {
-			return false
+			continue
 		}
-		if !strings.EqualFold(status.State, "running") {
+		if strings.EqualFold(status.Health, "unhealthy") || strings.EqualFold(status.State, "exited") || strings.EqualFold(status.State, "dead") {
+			return true
+		}
+	}
+	return false
+}
+
+func composeServicesAll(cfg serviceConfig, statuses []composeServiceStatus, healthy func(composeServiceStatus) bool) bool {
+	byService := make(map[string]composeServiceStatus, len(statuses))
+	for _, status := range statuses {
+		byService[status.Service] = status
+	}
+	for _, service := range cfg.ComposeServices {
+		status, ok := byService[service]
+		if !ok || !strings.EqualFold(status.State, "running") || !healthy(status) {
 			return false
 		}
 	}
-
 	return true
 }
 
@@ -1495,13 +1626,10 @@ func healthCheckCmd(ctx context.Context, tracker *operationTracker, services map
 			checks.Add(1)
 			go func() {
 				defer checks.Done()
-				unlock, lockErr := lockComposeProjectContext(ctx, group.config)
-				var statuses []composeServiceStatus
-				readErr := lockErr
-				if lockErr == nil {
-					statuses, readErr = readComposeStatusesContext(ctx, group.config)
-					unlock()
-				}
+				// Status reads are read-only, so they never wait behind a
+				// mutation holding the project lock. Results for services that
+				// are starting or restarting are discarded by Update.
+				statuses, readErr := readComposeStatusesContext(ctx, group.config)
 				for _, snapshot := range group.members {
 					cfg := snapshot.config
 					result := serviceHealthResult{
@@ -1547,7 +1675,7 @@ func restartServiceCmd(ctx context.Context, tracker *operationTracker, key strin
 				lastLogTail: "Compose services are running.",
 				generation:  generation,
 			}
-			if err := waitForReadinessContext(ctx, cfg); err != nil {
+			if err := waitForServiceReadiness(ctx, cfg); err != nil {
 				next.running = false
 				next.exitErr = fmt.Errorf("readiness: %w", err)
 				next.stoppedAt = time.Now()
@@ -1560,7 +1688,7 @@ func restartServiceCmd(ctx context.Context, tracker *operationTracker, key strin
 		}
 
 		if previous != nil {
-			if err := previous.stop(ctx); err != nil {
+			if err := previous.stop(); err != nil {
 				result.err = err
 				return result
 			}
@@ -1578,7 +1706,7 @@ func restartServiceCmd(ctx context.Context, tracker *operationTracker, key strin
 		}
 		tracker.track(next)
 		if err := waitForReadinessContext(ctx, next.config); err != nil {
-			stopErr := next.process.stop(ctx)
+			stopErr := next.process.stop()
 			if stopErr == nil {
 				tracker.release(next.process)
 				result.err = err
@@ -1596,9 +1724,9 @@ func restartServiceCmd(ctx context.Context, tracker *operationTracker, key strin
 	})
 }
 
-func stopServiceCmd(ctx context.Context, tracker *operationTracker, key string, process *serviceProcess, generation uint64) tea.Cmd {
+func stopServiceCmd(tracker *operationTracker, key string, process *serviceProcess, generation uint64) tea.Cmd {
 	return tracker.command(func() tea.Msg {
-		return stopResultMsg{key: key, pid: process.pid, generation: generation, err: process.stop(ctx)}
+		return stopResultMsg{key: key, pid: process.pid, generation: generation, err: process.stop()}
 	})
 }
 
@@ -2021,7 +2149,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if !state.config.isComposeService() {
 				if state.config.Key == selectedKey {
-					state.lastLogTail = readLogTail(state.config.LogFile, 18)
+					state.lastLogTail = readLogTail(state.config.LogFile, logTailLines)
 				}
 				resetRestartBackoffAfterHealthy(state, now)
 			}
@@ -2089,7 +2217,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			state.exitErr = fmt.Errorf("liveness failed: %w", result.err)
 			state.restarting = true
-			commands = append(commands, stopServiceCmd(m.runtimeCtx, m.operations, state.config.Key, state.process, state.generation))
+			commands = append(commands, stopServiceCmd(m.operations, state.config.Key, state.process, state.generation))
 		}
 		m.anyExited = m.currentlyDegraded()
 		return m, tea.Batch(commands...)
@@ -2142,7 +2270,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			state.retireStoppedProcess()
 			state.exitErr = msg.err
 			state.stoppedAt = time.Now()
-			state.lastLogTail = readLogTail(state.config.LogFile, 18)
+			state.lastLogTail = readLogTail(state.config.LogFile, logTailLines)
 			if state.config.AutoRestart && !m.shuttingDown {
 				state.restartAttempt++
 				state.nextRestartAt = time.Now().Add(backoffDelay(state.restartAttempt))
@@ -2159,128 +2287,247 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+const (
+	// minDashboardWidth is the narrowest terminal that gets the bordered dashboard.
+	minDashboardWidth = 60
+	// minLogPanelHeight is a top border, one log line, and a bottom border.
+	minLogPanelHeight = 3
+
+	listGutter        = 2
+	pidColumnWidth    = 7
+	ageColumnWidth    = 8  // fits "1m 35s" / "2d 4h"
+	statusColumnWidth = 10 // fits the longest chip: "⠋ starting"
+)
+
+// frame is one laid-out screen. It is the only source of screen geometry:
+// View draws its lines and mouse hit testing reads its service rows, so the
+// drawn list and the clickable list cannot drift apart.
+type frame struct {
+	lines []string
+	// rows maps a screen row to the model.order index drawn on it.
+	rows map[int]int
+	// rowX0 and rowX1 bound the clickable cells of a service row.
+	rowX0, rowX1 int
+}
+
 func (m model) View() string {
-	if m.showingInfo {
-		return m.renderInfoScreen()
+	return strings.Join(m.frame().lines, "\n")
+}
+
+// frame lays out the current screen and clips it to the terminal. Every
+// section already fits its budget; the clip is the final guarantee that a
+// frame never wraps or scrolls, which would corrupt Bubble Tea's line diffing
+// and shift rows away from the coordinates mouse hit testing expects.
+func (m model) frame() frame {
+	f := m.layoutFrame()
+	if m.height > 0 && len(f.lines) > m.height {
+		f.lines = f.lines[:m.height]
 	}
-	if m.selectingText && m.selectionView != "" {
-		return m.selectionView
+	if m.width > 0 {
+		for i, line := range f.lines {
+			f.lines[i] = ansi.Truncate(line, m.width, "")
+		}
 	}
-	if m.width < 60 || m.height < 12 {
+	return f
+}
+
+// layoutFrame renders the current screen without the final clip.
+func (m model) layoutFrame() frame {
+	switch {
+	case m.showingInfo:
+		return frame{lines: strings.Split(m.renderInfoScreen(), "\n")}
+	case m.selectingText && m.selectionView != "":
+		return frame{lines: strings.Split(m.selectionView, "\n")}
+	default:
+		return m.renderDashboard()
+	}
+}
+
+// renderDashboard fills the terminal exactly. When the full layout does not
+// fit, it gives up the bordered hero, then the second footer line, before
+// falling back to the compact view; it never lets the frame overflow.
+func (m model) renderDashboard() frame {
+	if m.width < minDashboardWidth {
 		return m.renderCompactFallback()
 	}
-
+	width := m.width - m.styles.app.GetHorizontalFrameSize()
 	selected := m.selectedState()
-	width := max(60, m.width-2)
-
-	hero := m.renderHero(width)
-	list := m.renderServiceList(width)
+	list, indices := m.serviceListRows(width)
 	focus := m.renderFocusLine(selected, width)
-	footer := m.renderFooter(width)
-
-	used := lipgloss.Height(hero) +
-		lipgloss.Height(list) +
-		lipgloss.Height(focus) +
-		lipgloss.Height(footer) +
-		2 // app vertical padding
-	logHeight := max(4, m.height-used)
-
-	logs := m.renderLogPanel(selected, width, logHeight)
-	layout := lipgloss.JoinVertical(lipgloss.Left, hero, list, focus, logs, footer)
-	return m.styles.app.Render(layout)
+	for _, variant := range []struct{ fullHero, fullFooter bool }{{true, true}, {false, true}, {false, false}} {
+		hero := m.renderHero(width, variant.fullHero)
+		footer := m.renderFooter(width, variant.fullFooter)
+		logHeight := m.height - lipgloss.Height(hero) - len(list) - lipgloss.Height(focus) - lipgloss.Height(footer)
+		if logHeight < minLogPanelHeight {
+			continue
+		}
+		logs := m.renderLogPanel(selected, width, logHeight)
+		layout := lipgloss.JoinVertical(lipgloss.Left, hero, strings.Join(list, "\n"), focus, logs, footer)
+		left := m.styles.app.GetPaddingLeft()
+		f := frame{
+			lines: strings.Split(m.styles.app.Render(layout), "\n"),
+			rows:  make(map[int]int, len(indices)),
+			rowX0: left,
+			rowX1: left + width,
+		}
+		top := lipgloss.Height(hero) + 1 // the list header
+		for i, index := range indices {
+			f.rows[top+i] = index
+		}
+		return f
+	}
+	return m.renderCompactFallback()
 }
 
 // renderInfoScreen is a small, service-independent view for build and runtime
 // details. It deliberately keeps a stable shape so more information can be
 // added without changing the dashboard's supervision layout.
 func (m model) renderInfoScreen() string {
-	width := max(24, m.width-2)
-	title := m.styles.heroTitle.Render(m.title + " · INFO")
-	label := m.styles.muted.Render("version")
-	build := m.styles.kpiValue.Render(version)
-	help := m.styles.muted.Render("i / esc return · q quit")
-	content := lipgloss.JoinVertical(lipgloss.Left,
-		title,
+	s := m.styles
+	box := s.heroHealthy.UnsetMarginBottom()
+	width := max(24, m.width-s.app.GetHorizontalFrameSize())
+	inner := width - box.GetHorizontalFrameSize()
+	indent := s.heroFill.Render("  ")
+	content := strings.Join([]string{
+		s.heroTitle.Render(truncateText(m.title+" · INFO", inner)),
 		"",
-		"  "+label+"  "+build,
+		indent + s.heroMuted.Render("version") + indent + s.heroValue.Render(truncateText(version, max(1, inner-11))),
 		"",
-		"  "+help,
-	)
-	return m.styles.app.Render(m.styles.heroHealthy.Width(width).Render(content))
+		indent + s.heroMuted.Render(truncateText("i / esc return · q quit", max(1, inner-2))),
+	}, "\n")
+	return s.app.Render(box.Width(width - box.GetHorizontalBorderSize()).Render(content))
 }
 
-func (m model) renderCompactFallback() string {
+// renderCompactFallback is the small-terminal view: plain text whose service
+// list scrolls to keep the selection visible, with the log tail in the rows
+// that remain. Rows may exceed the width and, below about six rows, the
+// footer may exceed the height; frame's final clip handles both by design.
+func (m model) renderCompactFallback() frame {
 	selected := m.selectedState()
-	var b strings.Builder
-	b.WriteString(m.title + "\n")
-	b.WriteString("resize terminal for dashboard mode\n\n")
-	for i, key := range m.order {
-		state := m.services[key]
+	upCount, activeCount := m.liveCounts()
+	summary := fmt.Sprintf("%d/%d live", upCount, activeCount)
+	if m.shuttingDown {
+		summary = "shutting down"
+	}
+	lines := []string{m.title + "  " + summary, "resize terminal for dashboard mode"}
+	var footer []string
+	switch {
+	case m.selectingText:
+		footer = []string{textSelectionHint}
+	case m.shuttingDown:
+		footer = []string{m.shutdownPhase}
+	default:
+		footer = []string{"i info · " + m.actionHint() + " · q quit", linkHint}
+		if m.linkError != "" {
+			footer = append(footer, m.linkError)
+		}
+	}
+
+	budget := len(m.order) + logTailLines
+	if m.height > 0 {
+		budget = max(1, m.height-len(lines)-len(footer))
+	}
+	// Keep the selected log path and one log line when there is room for them.
+	shown := min(len(m.order), max(1, budget-2))
+	start := max(0, min(m.selected-shown/2, len(m.order)-shown))
+	nameW := 0
+	for _, key := range m.order {
+		if state := m.services[key]; state != nil {
+			nameW = max(nameW, ansi.StringWidth(state.config.Name))
+		}
+	}
+	nameW = min(nameW, 16)
+
+	f := frame{rows: make(map[int]int, shown), rowX1: m.width}
+	for i := start; i < start+shown; i++ {
+		state := m.services[m.order[i]]
+		if state == nil {
+			continue
+		}
 		cursor := " "
 		if i == m.selected {
 			cursor = "▌"
 		}
-		status := "◯ down"
+		row := cursor + " " + padCell(state.config.Name, nameW) + " " + padCell(compactStatus(state, m.spinnerFrame), 10) + " ports=" + strings.Join(state.config.Ports, ",")
+		if state.pid > 0 {
+			row += " pid=" + strconv.Itoa(state.pid)
+		}
+		f.rows[len(lines)] = i
+		lines = append(lines, row)
+	}
+
+	if logRows := budget - shown; logRows > 0 {
+		logRel := selected.config.LogFile
+		if rel, err := filepath.Rel(m.rootDir, logRel); err == nil {
+			logRel = rel
+		}
+		lines = append(lines, "selected: "+logRel)
+		var tail []string
 		switch {
-		case state.stopping:
-			status = spinnerGlyph(m.spinnerFrame) + " stopping"
-		case state.shutdownErr != nil:
-			status = "✕ failed"
-		case state.keptRunning:
-			status = "● kept"
-		case state.shutdownDone:
-			status = "◯ stopped"
-		case state.inactive:
-			status = "◯ inactive"
-		case state.startPending:
-			status = spinnerGlyph(m.spinnerFrame) + " waiting"
-		case state.starting:
-			status = spinnerGlyph(m.spinnerFrame) + " starting"
-		case state.restarting:
-			status = spinnerGlyph(m.spinnerFrame) + " restart"
-		case state.running:
-			status = "● live"
-		case state.exitErr != nil:
-			status = "✕ exit"
+		case selected.inactive:
+			tail = []string{"Optional service. Press s to start."}
+		case strings.TrimSpace(selected.lastLogTail) == "":
+			tail = []string{"no log output yet"}
+		default:
+			tail = sanitizeLogText(selected.lastLogTail)
 		}
-		b.WriteString(fmt.Sprintf("%s %-10s %-10s pid=%d ports=%s\n", cursor, state.config.Name, status, state.pid, strings.Join(state.config.Ports, ",")))
-	}
-	if m.shuttingDown {
-		b.WriteString("\n" + m.shutdownPhase + "\n")
-	}
-	b.WriteString("\n")
-	b.WriteString(fmt.Sprintf("selected: %s\n", selected.config.LogFile))
-	if selected.inactive {
-		b.WriteString("Optional service. Press s to start.\n")
-	} else if selected.lastLogTail == "" {
-		b.WriteString("no log output yet\n")
-	} else {
-		b.WriteString(selected.lastLogTail)
-	}
-	if m.selectingText {
-		b.WriteString("\n" + textSelectionHint + "\n")
-	} else if !m.shuttingDown {
-		b.WriteString("\ni info · " + m.actionHint() + " · q quit\n")
-		b.WriteString(linkHint + "\n")
-		if m.linkError != "" {
-			b.WriteString(m.linkError + "\n")
+		if keep := logRows - 1; len(tail) > keep {
+			tail = tail[len(tail)-keep:]
 		}
+		lines = append(lines, tail...)
 	}
-	return b.String()
+	f.lines = append(lines, footer...)
+	return f
 }
 
-func (m model) renderHero(width int) string {
-	upCount, activeCount := 0, 0
+// compactStatus is the plain-text form of statusChip for the compact view.
+func compactStatus(state *serviceState, spinnerFrame int) string {
+	switch {
+	case state.stopping:
+		return spinnerGlyph(spinnerFrame) + " stopping"
+	case state.shutdownErr != nil:
+		return "✕ failed"
+	case state.keptRunning:
+		return "● kept"
+	case state.shutdownDone:
+		return "◯ stopped"
+	case state.inactive:
+		return "◯ inactive"
+	case state.startPending:
+		return spinnerGlyph(spinnerFrame) + " waiting"
+	case state.starting:
+		return spinnerGlyph(spinnerFrame) + " starting"
+	case state.restarting:
+		return spinnerGlyph(spinnerFrame) + " restart"
+	case state.running:
+		return "● live"
+	case state.exitErr != nil:
+		return "✕ exit"
+	}
+	return "◯ down"
+}
+
+// liveCounts reports running services out of those not deliberately inactive.
+func (m model) liveCounts() (up, active int) {
 	for _, key := range m.order {
 		state := m.services[key]
 		if state != nil && state.inactive {
 			continue
 		}
-		activeCount++
+		active++
 		if state != nil && state.running {
-			upCount++
+			up++
 		}
 	}
+	return up, active
+}
+
+// renderHero draws the title bar: bordered when full, otherwise a single
+// tinted band. Every segment carries the bar background explicitly, because
+// an inner style's reset would otherwise punch a hole in the outer one.
+func (m model) renderHero(width int, full bool) string {
+	s := m.styles
+	upCount, activeCount := m.liveCounts()
 
 	// Healthy: solid green pill. Degraded: alternate danger/warn each 500ms
 	// (5 spinner frames) so the eye is drawn to the count without it being
@@ -2289,168 +2536,136 @@ func (m model) renderHero(width int) string {
 	if activeCount == 0 {
 		badgeText = " all inactive "
 	}
-	var badge string
-	if m.shuttingDown {
+	badgeStyle := s.badgeHealthy
+	switch {
+	case m.shuttingDown:
 		badgeText = " shutting down "
-		badge = m.styles.badgeWarn.Render(badgeText)
-	} else if !m.anyExited {
-		badge = m.styles.badgeHealthy.Render(badgeText)
-	} else if (m.spinnerFrame/5)%2 == 0 {
-		badge = m.styles.badgeDanger.Render(badgeText)
-	} else {
-		badge = m.styles.badgeWarn.Render(badgeText)
+		badgeStyle = s.badgeWarn
+	case m.anyExited && (m.spinnerFrame/5)%2 == 0:
+		badgeStyle = s.badgeDanger
+	case m.anyExited:
+		badgeStyle = s.badgeWarn
 	}
-
-	title := m.styles.heroTitle.Render(m.title)
+	badge := badgeStyle.Render(badgeText)
 
 	// Middle: show the currently selected service so the eye has a target.
 	var middle string
 	if m.shuttingDown {
-		middle = m.styles.kpiValue.Render(truncateText(m.shutdownPhase, 24))
+		middle = s.heroValue.Render(truncateText(m.shutdownPhase, 24))
 	} else if sel := m.selectedState(); sel != nil && sel.config.Name != "" {
-		middle = m.styles.muted.Render("focus ") + m.styles.kpiValue.Render(sel.config.Name)
+		middle = s.heroMuted.Render("focus ") + s.heroValue.Render(sel.config.Name)
 	}
 
 	metaText := fmt.Sprintf("log cap %s", humanBytes(m.maxLogBytes))
 	if m.shuttingDown {
 		metaText = "compose stays up"
-		if width < 100 {
-			metaText = ""
+	}
+	meta := s.heroMuted.Render(metaText)
+
+	style := s.heroBand
+	if full {
+		style = s.heroHealthy
+		if m.anyExited {
+			style = s.heroDegraded
 		}
 	}
-	meta := m.styles.muted.Render(metaText)
-
-	left := lipgloss.JoinHorizontal(lipgloss.Center, title, "  ", badge)
-	leftW := lipgloss.Width(left)
-	middleW := lipgloss.Width(middle)
-	metaW := lipgloss.Width(meta)
-	// 6 = 2 (border) + 4 (horizontal padding inside the border, 2 each side).
-	// Distribute remaining space: half before middle, half after.
-	remaining := width - leftW - middleW - metaW - 6
-	if remaining < 2 {
-		remaining = 2
-	}
-	leftGap := remaining / 2
-	rightGap := remaining - leftGap
-	if leftGap < 1 {
-		leftGap = 1
-	}
-	if rightGap < 1 {
-		rightGap = 1
-	}
-	content := left + strings.Repeat(" ", leftGap) + middle + strings.Repeat(" ", rightGap) + meta
-
-	heroStyle := m.styles.heroHealthy
-	if m.anyExited {
-		heroStyle = m.styles.heroDegraded
-	}
-	return heroStyle.Width(width).Render(content)
+	inner := width - style.GetHorizontalFrameSize()
+	gap := s.heroFill.Render("  ")
+	title := s.heroTitle.Render(truncateText(m.title, max(1, inner-lipgloss.Width(badge)-2)))
+	content := m.heroLine(inner, title+gap+badge, middle, meta)
+	return style.Width(width - style.GetHorizontalBorderSize()).Render(content)
 }
 
-// columnWidths derives shared column widths for the service list so the header
-// and rows stay aligned regardless of name/port lengths in the running stack.
-func (m model) columnWidths(width int) (nameW, portsW, pidW, ageW, statusW int) {
-	nameW = 6
-	portsW = 5
+// heroLine places left, middle, and meta on one line of exactly inner cells,
+// dropping meta and then middle when they do not fit with a gap on each side.
+func (m model) heroLine(inner int, left, middle, meta string) string {
+	fill := func(n int) string {
+		return m.styles.heroFill.Render(strings.Repeat(" ", max(0, n)))
+	}
+	leftW, middleW, metaW := lipgloss.Width(left), lipgloss.Width(middle), lipgloss.Width(meta)
+	if leftW+middleW+metaW+2 > inner {
+		meta, metaW = "", 0
+	}
+	if middleW > 0 && leftW+middleW+2 > inner {
+		middle, middleW = "", 0
+	}
+	left = ansi.Truncate(left, inner, "")
+	leftW = lipgloss.Width(left)
+	remaining := inner - leftW - middleW - metaW
+	if middle == "" && meta == "" {
+		return left + fill(remaining)
+	}
+	leftGap := remaining / 2
+	return left + fill(leftGap) + middle + fill(remaining-leftGap) + meta
+}
+
+// columnWidths derives the name and ports widths shared by the header and rows.
+// Ports shrink first, then names, so a row never exceeds width.
+func (m model) columnWidths(width int) (nameW, portsW int) {
+	nameW, portsW = len("service"), len("ports")
 	for _, key := range m.order {
 		state := m.services[key]
 		if state == nil {
 			continue
 		}
-		if n := len(state.config.Name); n > nameW {
-			nameW = n
-		}
-		if p := len(strings.Join(state.config.Ports, ",")); p > portsW {
-			portsW = p
-		}
+		nameW = max(nameW, ansi.StringWidth(state.config.Name))
+		portsW = max(portsW, ansi.StringWidth(strings.Join(state.config.Ports, ",")))
 	}
-	pidW = 7
-	ageW = 8     // fits "1m 35s" / "2d 4h" with the new space separator
-	statusW = 10 // fits the longest chip: "⠋ starting"
-	// Guard against absurd port lists eating the entire row.
-	maxPorts := max(8, width-nameW-pidW-ageW-statusW-12)
-	if portsW > maxPorts {
-		portsW = maxPorts
+	// One gutter holds the cursor; four separate the five columns.
+	available := width - 5*listGutter - pidColumnWidth - ageColumnWidth - statusColumnWidth
+	if nameW+portsW <= available {
+		return nameW, portsW
 	}
-	return
+	portsW = max(len("ports"), min(portsW, available-nameW))
+	nameW = max(4, available-portsW)
+	return nameW, portsW
 }
 
-func (m model) renderServiceList(width int) string {
-	return strings.Join(m.serviceListRows(width), "\n")
-}
+// serviceListRows renders the header and one row per service, each exactly
+// width cells wide, and reports the model.order index of every service row.
+func (m model) serviceListRows(width int) ([]string, []int) {
+	s := m.styles
+	nameW, portsW := m.columnWidths(width)
+	gutter := strings.Repeat(" ", listGutter)
+	cells := func(name, ports, pid, age string) string {
+		return padCell(name, nameW) + gutter + padCell(ports, portsW) + gutter + padCell(pid, pidColumnWidth) + gutter + padCell(age, ageColumnWidth) + gutter
+	}
 
-// Keep hit testing and rendering on the same rows, including wrapped content.
-func (m model) serviceListRows(width int) []string {
-	nameW, portsW, pidW, ageW, statusW := m.columnWidths(width)
-
-	headerFmt := fmt.Sprintf("  %%-%ds  %%-%ds  %%-%ds  %%-%ds  %%-%ds", nameW, portsW, pidW, ageW, statusW)
-	header := m.styles.listHeader.Render(fmt.Sprintf(headerFmt, "service", "ports", "pid", "uptime", "status"))
-
-	rows := make([]string, 0, len(m.order)+1)
-	rows = append(rows, header)
+	rows := []string{s.listHeader.Width(width).Render(gutter + cells("service", "ports", "pid", "uptime") + "status")}
+	indices := make([]int, 0, len(m.order))
 	for i, key := range m.order {
 		state := m.services[key]
 		if state == nil {
 			continue
 		}
-
-		cursor := "  "
-		if i == m.selected {
-			cursor = m.styles.selectedAccent.Render("▌ ")
-		}
-		rowFmt := fmt.Sprintf("%%s%%-%ds  %%-%ds  %%-%ds  %%-%ds  ", nameW, portsW, pidW, ageW)
-		body := fmt.Sprintf(
-			rowFmt,
-			cursor,
-			truncateText(state.config.Name, nameW),
-			truncateText(strings.Join(state.config.Ports, ","), portsW),
-			pidLabel(state.pid),
-			m.uptimeText(state),
-		)
-		row := body + m.statusChip(state, statusW)
-
-		if i == m.selected {
-			row = m.styles.listSelected.Width(width).Render(row)
+		body := cells(state.config.Name, strings.Join(state.config.Ports, ","), pidLabel(state.pid), m.uptimeText(state))
+		selected := i == m.selected
+		var row string
+		if selected {
+			// The selected tint is applied per segment so chip resets do not clear it.
+			row = s.selectedAccent.Render("▌ ") + s.listSelected.Render(body) + m.statusChip(state, statusColumnWidth, true)
+			row = s.listSelected.Width(width).Render(row)
 		} else {
-			row = lipgloss.NewStyle().Width(width).Render(row)
+			row = gutter + body + m.statusChip(state, statusColumnWidth, false)
+			row += strings.Repeat(" ", max(0, width-lipgloss.Width(row)))
 		}
 		rows = append(rows, row)
+		indices = append(indices, i)
 	}
-	return rows
+	return rows, indices
 }
 
-// serviceAt returns the service under a terminal cell, excluding other panels.
+// serviceAt returns the service drawn under a terminal cell, excluding other panels.
 func (m model) serviceAt(x, y int) (int, bool) {
 	if x < 0 || x >= m.width || y < 0 || y >= m.height {
 		return 0, false
 	}
-	// Bubble Tea keeps the bottom of a view when it exceeds the terminal height.
-	y += max(0, lipgloss.Height(m.View())-m.height)
-	if m.width < 60 || m.height < 12 {
-		index := y - lipgloss.Height(m.title+"\nresize terminal for dashboard mode\n")
-		return index, index >= 0 && index < len(m.order)
-	}
-	width := max(60, m.width-2)
-	left := m.styles.app.GetMarginLeft() + m.styles.app.GetBorderLeftSize() + m.styles.app.GetPaddingLeft()
-	if x < left || x >= left+width {
+	f := m.frame()
+	index, ok := f.rows[y]
+	if !ok || x < f.rowX0 || x >= f.rowX1 {
 		return 0, false
 	}
-	top := m.styles.app.GetMarginTop() + m.styles.app.GetBorderTopSize() + m.styles.app.GetPaddingTop()
-	rows := m.serviceListRows(width)
-	top += lipgloss.Height(m.renderHero(width)) + lipgloss.Height(rows[0])
-	row := 1
-	for i, key := range m.order {
-		if m.services[key] == nil {
-			continue
-		}
-		height := lipgloss.Height(rows[row])
-		if y >= top && y < top+height {
-			return i, true
-		}
-		top += height
-		row++
-	}
-	return 0, false
+	return index, true
 }
 
 const wheelStepInterval = 100 * time.Millisecond
@@ -2482,7 +2697,9 @@ func (m *model) handleMouse(msg tea.MouseMsg, now time.Time) {
 	}
 }
 
-func (m model) statusChip(state *serviceState, width int) string {
+// statusChip renders the row status padded to width. On the selected row the
+// chip and its padding carry the row tint so the highlight stays continuous.
+func (m model) statusChip(state *serviceState, width int, selected bool) string {
 	glyph := "◯"
 	label := "down"
 	style := m.styles.chipDown
@@ -2530,17 +2747,22 @@ func (m model) statusChip(state *serviceState, width int) string {
 		label = "down"
 		style = m.styles.chipDanger
 	}
-	rendered := style.Render(glyph + " " + label)
-	if pad := width - lipgloss.Width(rendered); pad > 0 {
-		rendered += strings.Repeat(" ", pad)
+	text := truncateText(glyph+" "+label, width)
+	pad := strings.Repeat(" ", max(0, width-ansi.StringWidth(text)))
+	if selected {
+		return style.Background(m.styles.listSelected.GetBackground()).Render(text) + m.styles.listSelected.Render(pad)
 	}
-	return rendered
+	return style.Render(text) + pad
 }
 
-// renderFocusLine renders a single line summarizing the selected service's command
-// and log file, plus its last-exit message if it has one. Indented to match the
-// service list (3-column gutter), and prefixed with a subtle separator above it.
+// renderFocusLine renders exactly one line summarizing the selected service's
+// command and log file, or its last-exit message if it has one. Indented to
+// match the service list's cursor gutter.
 func (m model) renderFocusLine(state *serviceState, width int) string {
+	return ansi.Truncate(m.focusLineContent(state, width), width, "…")
+}
+
+func (m model) focusLineContent(state *serviceState, width int) string {
 	if state == nil {
 		return ""
 	}
@@ -2552,7 +2774,7 @@ func (m model) renderFocusLine(state *serviceState, width int) string {
 		case state.stopping:
 			message = "Stopping " + state.config.Name + " gracefully…"
 		case state.shutdownErr != nil:
-			message = "Failed to stop " + state.config.Name + ": " + state.shutdownErr.Error()
+			message = "Failed to stop " + state.config.Name + ": " + singleLine(state.shutdownErr.Error())
 		case state.keptRunning:
 			message = state.config.Name + " is managed by Compose and will remain running."
 		case state.shutdownDone:
@@ -2560,48 +2782,55 @@ func (m model) renderFocusLine(state *serviceState, width int) string {
 		default:
 			message = "Waiting to stop " + state.config.Name + "…"
 		}
-		return lipgloss.NewStyle().Width(width).Render("  " + truncateText(message, max(20, width-4)))
+		return "  " + message
 	}
 
 	if state.inactive {
 		return "  Inactive · press s to start"
 	}
 	if state.startPending {
-		return "  " + truncateText("Waiting for dependencies: "+strings.Join(state.config.DependsOn, ", "), max(0, width-4))
+		return "  Waiting for dependencies: " + strings.Join(state.config.DependsOn, ", ")
 	}
-	cmd := state.config.commandText()
+	if state.exitErr != nil {
+		// Two leading spaces, two padding cells, and two spaces around the message.
+		message := truncateText(singleLine(state.exitErr.Error()), max(1, width-6))
+		return "  " + m.styles.statusDanger.Render(" "+message+" ")
+	}
+
 	logRel := state.config.LogFile
 	if rel, err := filepath.Rel(m.rootDir, logRel); err == nil {
 		logRel = rel
 	}
-
-	cmdLabel := m.styles.muted.Render("cmd")
-	logLabel := m.styles.muted.Render("log")
-	sep := m.styles.muted.Render("  ·  ")
-
-	// Reserve space for "  cmd " + " " + "  · " + " log " + log + a small margin.
-	cmdMax := max(20, width-len(logRel)-18)
-	cmdText := truncateText(cmd, cmdMax)
-	line := "  " + cmdLabel + " " + cmdText + sep + logLabel + " " + logRel
-
-	if state.exitErr != nil {
-		errMsg := truncateText(state.exitErr.Error(), max(20, width-6))
-		line = "  " + m.styles.statusDanger.Render(" "+errMsg+" ")
-	}
-	return lipgloss.NewStyle().Width(width).Render(line)
+	logPart := m.styles.muted.Render("  ·  log") + " " + logRel
+	cmdPart := m.styles.muted.Render("cmd") + " "
+	// Prefer the whole log path; the command absorbs the truncation.
+	cmdMax := max(12, width-2-lipgloss.Width(cmdPart)-lipgloss.Width(logPart))
+	return "  " + cmdPart + truncateText(singleLine(state.config.commandText()), cmdMax) + logPart
 }
 
+// renderLogPanel draws the selected log tail in a bordered box exactly
+// width × height cells. Output is sanitized so terminal control sequences in
+// the log cannot move the cursor or overrun the border.
 func (m model) renderLogPanel(state *serviceState, width, height int) string {
-	logContent := state.lastLogTail
-	if state.inactive {
-		logContent = "Optional service. Press s to start it and its dependencies."
-	} else if strings.TrimSpace(logContent) == "" {
-		logContent = "No output yet. Waiting for the process to write to its log file."
+	box := m.styles.logBox
+	innerW := width - box.GetHorizontalFrameSize()
+	innerH := height - box.GetVerticalFrameSize()
+	var lines []string
+	switch {
+	case state.inactive:
+		lines = []string{"Optional service. Press s to start it and its dependencies."}
+	case strings.TrimSpace(state.lastLogTail) == "":
+		lines = []string{"No output yet. Waiting for the process to write to its log file."}
+	default:
+		lines = sanitizeLogText(state.lastLogTail)
 	}
-	innerW := max(8, width-4)
-	innerH := max(2, height-2)
-	logContent = clampLogTail(logContent, innerW, innerH)
-	return m.styles.logBox.Width(width - 2).Height(height - 1).Render(logContent)
+	if len(lines) > innerH {
+		lines = lines[len(lines)-innerH:]
+	}
+	for i := range lines {
+		lines[i] = truncateText(lines[i], innerW)
+	}
+	return box.Width(width - box.GetHorizontalBorderSize()).Height(innerH).Render(strings.Join(lines, "\n"))
 }
 
 func (m model) actionHint() string {
@@ -2614,13 +2843,21 @@ func (m model) actionHint() string {
 	return "r restart"
 }
 
-func (m model) renderFooter(width int) string {
+// renderFooter draws key hints. The full footer wraps onto as many rows as it
+// needs; the reduced one is a single row for short terminals.
+func (m model) renderFooter(width int, full bool) string {
 	keysText := "j/k move · i info · " + m.actionHint() + " · q quit"
 	if m.shuttingDown {
 		keysText = "shutting down · q again hides progress"
 	}
 	if m.selectingText {
 		keysText = textSelectionHint
+	}
+	if !full {
+		if m.linkError != "" && !m.shuttingDown && !m.selectingText {
+			keysText = m.linkError
+		}
+		return m.styles.muted.Render(truncateText(keysText, width))
 	}
 	if !m.shuttingDown && !m.selectingText {
 		keysText += "\n" + linkHint
@@ -2636,16 +2873,10 @@ func (m model) renderFooter(width int) string {
 		rightText = "please wait"
 	}
 	if lipgloss.Width(keys)+lipgloss.Width(rightText)+3 > width {
-		rightText = ""
+		return keys
 	}
 	right := m.styles.muted.Render(rightText)
 	gap := width - lipgloss.Width(keys) - lipgloss.Width(right)
-	if gap < 1 {
-		gap = 1
-	}
-	if rightText == "" {
-		return keys
-	}
 	return lipgloss.JoinHorizontal(lipgloss.Top, keys, strings.Repeat(" ", gap)+right)
 }
 
@@ -2674,7 +2905,7 @@ func (m *model) refreshSelectedLog() {
 	if state.config.isComposeService() {
 		return
 	}
-	state.lastLogTail = readLogTail(state.config.LogFile, 18)
+	state.lastLogTail = readLogTail(state.config.LogFile, logTailLines)
 }
 
 // backoffDelay returns an exponential backoff capped at 30s.
@@ -2807,33 +3038,19 @@ func readLogTail(path string, maxLines int) string {
 	return strings.Join(lines, "\n")
 }
 
-func clampLogTail(text string, maxWidth, maxLines int) string {
-	if strings.TrimSpace(text) == "" {
-		return text
-	}
-
-	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
-	if len(lines) > maxLines {
-		lines = lines[len(lines)-maxLines:]
-	}
-	for i := range lines {
-		lines[i] = truncateText(lines[i], maxWidth)
-	}
-	return strings.Join(lines, "\n")
-}
-
+// truncateText fits value into maxWidth terminal cells, measuring display
+// width rather than runes so wide characters and escapes are counted correctly.
 func truncateText(value string, maxWidth int) string {
 	if maxWidth <= 0 {
 		return ""
 	}
-	runes := []rune(value)
-	if len(runes) <= maxWidth {
-		return value
-	}
-	if maxWidth == 1 {
-		return "…"
-	}
-	return string(runes[:maxWidth-1]) + "…"
+	return ansi.Truncate(value, maxWidth, "…")
+}
+
+// padCell truncates or right-pads value to exactly width terminal cells.
+func padCell(value string, width int) string {
+	value = truncateText(value, width)
+	return value + strings.Repeat(" ", max(0, width-ansi.StringWidth(value)))
 }
 
 func humanBytes(size int64) string {
@@ -2872,15 +3089,28 @@ func newStyles() styles {
 		MarginBottom(1)
 
 	return styles{
-		app: lipgloss.NewStyle().
-			Background(p.bg).
-			Foreground(p.text).
-			Padding(0, 1),
+		// The app and log panel use the terminal's own background. Tinted
+		// surfaces (hero, list header, selected row) are painted segment by
+		// segment, because an inner style's reset clears an outer background.
+		app:          lipgloss.NewStyle().Padding(0, 1),
 		heroHealthy:  heroBase.BorderForeground(p.accent),
 		heroDegraded: heroBase.BorderForeground(p.danger),
+		heroBand: lipgloss.NewStyle().
+			Background(p.panelAlt).
+			Padding(0, 1),
 		heroTitle: lipgloss.NewStyle().
 			Foreground(p.accent).
+			Background(p.panelAlt).
 			Bold(true),
+		heroValue: lipgloss.NewStyle().
+			Foreground(p.text).
+			Background(p.panelAlt).
+			Bold(true),
+		heroMuted: lipgloss.NewStyle().
+			Foreground(p.muted).
+			Background(p.panelAlt),
+		heroFill: lipgloss.NewStyle().
+			Background(p.panelAlt),
 		listHeader: lipgloss.NewStyle().
 			Foreground(p.muted).
 			Background(p.panelAlt),
@@ -2891,9 +3121,6 @@ func newStyles() styles {
 		selectedAccent: lipgloss.NewStyle().
 			Foreground(p.accent).
 			Background(selectedBg).
-			Bold(true),
-		kpiValue: lipgloss.NewStyle().
-			Foreground(p.text).
 			Bold(true),
 		muted: lipgloss.NewStyle().
 			Foreground(p.muted),
@@ -2929,87 +3156,84 @@ func newStyles() styles {
 			Bold(true).
 			Padding(0, 1),
 		logBox: lipgloss.NewStyle().
-			Foreground(p.text).
-			Background(lipgloss.Color("#0A0E14")).
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(p.border).
 			Padding(0, 1),
 	}
 }
 
+// cappedLogWriter receives a service's stdout and stderr. It never returns an
+// error: os/exec closes the service's pipe when its writer fails, and the
+// service would then die of SIGPIPE. Failures are kept and reported by Close.
+//
+// The file is opened in append mode and its size read on every write, so
+// supervisor events appended through other descriptors and external
+// truncation are never overwritten or padded with NUL bytes.
 type cappedLogWriter struct {
 	mu       sync.Mutex
 	file     *os.File
 	maxBytes int64
-	size     int64
+	err      error
 }
 
 func openCappedLogWriter(path string, maxBytes int64) (*cappedLogWriter, error) {
 	if err := capLogFile(path, maxBytes); err != nil {
 		return nil, err
 	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	info, err := file.Stat()
-	if err != nil {
-		_ = file.Close()
-		return nil, err
-	}
-	return &cappedLogWriter{file: file, maxBytes: maxBytes, size: info.Size()}, nil
+	return &cappedLogWriter{file: file, maxBytes: maxBytes}, nil
 }
 
 func (w *cappedLogWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	originalLength := len(p)
-	if w.maxBytes > 0 && int64(len(p)) >= w.maxBytes {
-		p = p[len(p)-int(w.maxBytes):]
-		if err := w.file.Truncate(0); err != nil {
-			return 0, err
-		}
-		w.size = 0
-	} else if w.maxBytes > 0 && w.size+int64(len(p)) > w.maxBytes {
-		retain := w.maxBytes*3/4 - int64(len(p))
-		if retain < 0 {
-			retain = 0
-		}
-		if retain > w.size {
-			retain = w.size
-		}
-		tail := make([]byte, retain)
-		if retain > 0 {
-			if _, err := w.file.ReadAt(tail, w.size-retain); err != nil {
-				return 0, err
-			}
-		}
-		if err := w.file.Truncate(0); err != nil {
-			return 0, err
-		}
-		if _, err := w.file.WriteAt(tail, 0); err != nil {
-			return 0, err
-		}
-		w.size = retain
+	if err := w.write(p); err != nil && w.err == nil {
+		w.err = fmt.Errorf("write log: %w", err)
 	}
-	if _, err := w.file.Seek(w.size, 0); err != nil {
-		return 0, err
-	}
-	written, err := w.file.Write(p)
-	w.size += int64(written)
-	if err != nil {
-		return written, err
-	}
-	if written != len(p) {
-		return written, io.ErrShortWrite
-	}
-	return originalLength, nil
+	return len(p), nil
 }
 
+func (w *cappedLogWriter) write(p []byte) error {
+	if w.maxBytes > 0 {
+		info, err := w.file.Stat()
+		if err != nil {
+			return err
+		}
+		size := info.Size()
+		switch {
+		case int64(len(p)) >= w.maxBytes:
+			p = p[len(p)-int(w.maxBytes):]
+			if err := w.file.Truncate(0); err != nil {
+				return err
+			}
+		case size+int64(len(p)) > w.maxBytes:
+			// Trim to 75% so a chatty process does not rewrite on every line.
+			retain := min(max(0, w.maxBytes*3/4-int64(len(p))), size)
+			tail := make([]byte, retain)
+			n, err := w.file.ReadAt(tail, size-retain)
+			if err != nil && !errors.Is(err, io.EOF) {
+				return err
+			}
+			if err := w.file.Truncate(0); err != nil {
+				return err
+			}
+			if _, err := w.file.Write(tail[:n]); err != nil {
+				return err
+			}
+		}
+	}
+	_, err := w.file.Write(p)
+	return err
+}
+
+// Close closes the log and reports the first write failure, if any.
 func (w *cappedLogWriter) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.file.Close()
+	return errors.Join(w.err, w.file.Close())
 }
 
 func capLogFile(path string, maxBytes int64) error {
