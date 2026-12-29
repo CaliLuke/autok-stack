@@ -23,8 +23,8 @@ func main() {
 
 	showVersion := flag.Bool("version", false, "Print the stack version and exit")
 	flag.Usage = func() {
-		fmt.Fprintln(flag.CommandLine.Output(), "Usage: stack [--version] [--help]")
-		fmt.Fprintln(flag.CommandLine.Output(), "\nRun from a repository with stack.toml, or set STACK_DEFAULT_DIR.")
+		_, _ = fmt.Fprintln(flag.CommandLine.Output(), "Usage: stack [--version] [--help]")
+		_, _ = fmt.Fprintln(flag.CommandLine.Output(), "\nRun from a repository with stack.toml, or set STACK_DEFAULT_DIR.")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -37,52 +37,63 @@ func main() {
 		os.Exit(2)
 	}
 
+	os.Exit(runStack())
+}
+
+// Return through the deferred lock and signal cleanup on every error path.
+func runStack() int {
 	cwd, err := os.Getwd()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to determine cwd: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 
 	cfg, err := loadConfig(cwd)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
-		os.Exit(1)
+		return 1
 	}
 
 	maxLogBytes, err := parseMaxLogBytes()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid MAX_LOG_BYTES: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 
 	for _, tool := range cfg.requiredTools {
 		if _, err := exec.LookPath(tool); err != nil {
 			fmt.Fprintf(os.Stderr, "%s is required but was not found in PATH\n", tool)
-			os.Exit(1)
+			return 1
 		}
 	}
 
-	if err := os.MkdirAll(cfg.logDir, 0o755); err != nil {
-		fmt.Fprintf(os.Stderr, "failed to create log dir: %v\n", err)
-		os.Exit(1)
+	if err := cfg.prepareDirectories(); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to prepare stack directories: %v\n", err)
+		return 1
 	}
 
 	releaseLock, err := acquireSingletonLock(cfg.rootDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	defer releaseLock()
+	logLock, err := lockLogDirectory(cfg.logDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer func() { _ = logLock.Close() }()
 
 	registry, err := openProcessRegistry(filepath.Join(cfg.logDir, "processes.json"))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to open process registry: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	warnings, err := registry.reapStale()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to recover stale processes: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	for _, warning := range warnings {
 		fmt.Fprintf(os.Stderr, "stack recovery warning: %s\n", warning)
@@ -90,7 +101,7 @@ func main() {
 
 	if err := prepareLogs(cfg.services); err != nil {
 		fmt.Fprintf(os.Stderr, "failed to prepare logs: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 
 	exitCh := make(chan processExitMsg, len(cfg.services)*2)
@@ -111,11 +122,9 @@ func main() {
 		order:         order,
 		exitCh:        exitCh,
 		styles:        newStyles(),
-		anyExited:     false,
 		runtimeCtx:    runtimeCtx,
 		cancel:        cancelRuntime,
 		operations:    operations,
-		earlyExits:    make(map[serviceGeneration]error),
 		bootResults:   bootResults,
 		bootRemaining: len(cfg.services),
 		bootDone:      bootDone,
@@ -130,28 +139,24 @@ func main() {
 	finalModel, err := program.Run()
 	cancelRuntime()
 	<-bootDone
-	pendingErr := operations.waitAndStopPending()
-	var visibleShutdownErr error
-	if fm, ok := finalModel.(model); ok {
-		visibleShutdownErr = fm.shutdownErr
-	}
-	shutdownErr := errors.Join(shutdownServices(services, order), pendingErr, visibleShutdownErr)
+	operations.drain()
+	fm, _ := finalModel.(model)
+	shutdownErr := errors.Join(finishShutdown(beginShutdownServices(services, order, operations.snapshot())), fm.shutdownErr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "stack terminal failed: %v\n", err)
-		os.Exit(1)
 	}
 	if shutdownErr != nil {
 		fmt.Fprintf(os.Stderr, "failed to stop services cleanly: %v\n", shutdownErr)
-		os.Exit(1)
 	}
-
-	if fm, ok := finalModel.(model); ok && fm.anyExited {
-		if fm.interrupted {
-			os.Exit(130)
-		}
-		os.Exit(1)
-	} else if ok && fm.interrupted {
-		os.Exit(130)
+	switch {
+	case err != nil || shutdownErr != nil:
+		return 1
+	case fm.interrupted:
+		return 130
+	case fm.anyExited:
+		return 1
+	default:
+		return 0
 	}
 }
 

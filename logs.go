@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 )
 
 func parseMaxLogBytes() (int64, error) {
@@ -27,34 +29,53 @@ func parseMaxLogBytes() (int64, error) {
 	return value, nil
 }
 
+func unsharedFile(info os.FileInfo) bool {
+	return info.Mode().IsRegular() && info.Sys().(*syscall.Stat_t).Nlink == 1
+}
+
 func prepareLogs(configs []serviceConfig) error {
+	// Preflight the catalog before rotating any session. Never follow a
+	// symlink or change permissions on an unrelated hard-linked file.
 	for _, cfg := range configs {
-		previous := cfg.LogFile + ".previous"
-		if info, err := os.Stat(cfg.LogFile); err == nil && info.Size() > 0 {
-			if info.IsDir() {
-				return fmt.Errorf("prepare %s log: %s is a directory", cfg.Key, cfg.LogFile)
+		for _, path := range []string{cfg.LogFile, cfg.LogFile + ".previous"} {
+			info, err := os.Lstat(path)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
 			}
-			if err := os.Remove(previous); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("remove previous %s log: %w", cfg.Key, err)
+			if err != nil {
+				return fmt.Errorf("inspect %s log: %w", cfg.Key, err)
 			}
+			if !unsharedFile(info) {
+				return fmt.Errorf("prepare %s log: %s must be a regular unshared file", cfg.Key, path)
+			}
+		}
+	}
+	for _, cfg := range configs {
+		info, err := os.Lstat(cfg.LogFile)
+		if err == nil && info.Size() > 0 {
+			previous := cfg.LogFile + ".previous"
 			if err := os.Rename(cfg.LogFile, previous); err != nil {
 				return fmt.Errorf("rotate %s log: %w", cfg.Key, err)
 			}
-			if err := os.Chmod(previous, 0o600); err != nil {
+			if err := os.Chmod(previous, 0600); err != nil {
 				return fmt.Errorf("secure previous %s log: %w", cfg.Key, err)
 			}
 		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("inspect %s log: %w", cfg.Key, err)
+			return err
 		}
-		if err := os.WriteFile(cfg.LogFile, nil, 0o600); err != nil {
+		file, err := os.OpenFile(cfg.LogFile, os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
+		if err != nil {
 			return fmt.Errorf("create %s log: %w", cfg.Key, err)
 		}
-		if err := os.Chmod(cfg.LogFile, 0o600); err != nil {
+		if err := errors.Join(file.Chmod(0600), file.Close()); err != nil {
 			return fmt.Errorf("secure %s log: %w", cfg.Key, err)
 		}
 	}
 	return nil
 }
+
+// Bound display memory even when a process writes a huge unterminated line.
+const maxTailBytes = 256 << 10
 
 func readLogTail(path string, maxLines int) string {
 	if maxLines <= 0 {
@@ -67,7 +88,7 @@ func readLogTail(path string, maxLines int) string {
 		}
 		return "failed to read log: " + err.Error()
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	info, err := file.Stat()
 	if err != nil {
 		return "failed to read log: " + err.Error()
@@ -77,18 +98,20 @@ func readLogTail(path string, maxLines int) string {
 	position := info.Size()
 	chunks := make([][]byte, 0, 4)
 	newlines := 0
-	for position > 0 && newlines <= maxLines {
+	for position > 0 && newlines <= maxLines && len(chunks) < maxTailBytes/int(chunkSize) {
 		size := min(chunkSize, position)
 		position -= size
 		chunk := make([]byte, size)
-		if _, err := file.ReadAt(chunk, position); err != nil {
+		n, err := file.ReadAt(chunk, position)
+		if err != nil && !errors.Is(err, io.EOF) {
 			return "failed to read log: " + err.Error()
 		}
+		chunk = chunk[:n]
 		newlines += bytes.Count(chunk, []byte{'\n'})
 		chunks = append(chunks, chunk)
 	}
 
-	var raw []byte
+	raw := make([]byte, 0, info.Size()-position)
 	for i := len(chunks) - 1; i >= 0; i-- {
 		raw = append(raw, chunks[i]...)
 	}
@@ -121,14 +144,16 @@ type cappedLogWriter struct {
 }
 
 func openCappedLogWriter(path string, maxBytes int64) (*cappedLogWriter, error) {
-	if err := capLogFile(path, maxBytes); err != nil {
-		return nil, err
-	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	return &cappedLogWriter{file: file, maxBytes: maxBytes}, nil
+	writer := &cappedLogWriter{file: file, maxBytes: maxBytes}
+	if err := writer.write(nil); err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	return writer, nil
 }
 
 func (w *cappedLogWriter) Write(p []byte) (int, error) {
@@ -146,6 +171,9 @@ func (w *cappedLogWriter) write(p []byte) error {
 		if err != nil {
 			return err
 		}
+		if !unsharedFile(info) {
+			return fmt.Errorf("%s must be a regular unshared file", w.file.Name())
+		}
 		size := info.Size()
 		switch {
 		case int64(len(p)) >= w.maxBytes:
@@ -153,9 +181,9 @@ func (w *cappedLogWriter) write(p []byte) error {
 			if err := w.file.Truncate(0); err != nil {
 				return err
 			}
-		case size+int64(len(p)) > w.maxBytes:
+		case size > w.maxBytes-int64(len(p)):
 			// Trim to 75% so a chatty process does not rewrite on every line.
-			retain := min(max(0, w.maxBytes*3/4-int64(len(p))), size)
+			retain := min(max(0, w.maxBytes-w.maxBytes/4-int64(len(p))), size)
 			tail := make([]byte, retain)
 			n, err := w.file.ReadAt(tail, size-retain)
 			if err != nil && !errors.Is(err, io.EOF) {
@@ -180,40 +208,25 @@ func (w *cappedLogWriter) Close() error {
 	return errors.Join(w.err, w.file.Close())
 }
 
-func capLogFile(path string, maxBytes int64) error {
-	info, err := os.Stat(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	if info.Size() <= maxBytes {
+func appendSupervisorEvent(path, format string, args ...any) error {
+	if path == "" {
 		return nil
 	}
-
-	file, err := os.Open(path)
+	maxBytes, err := parseMaxLogBytes()
 	if err != nil {
 		return err
 	}
-	defer file.Close()
-
-	// Trim to 75% so a chatty process does not force a full rewrite on every
-	// heartbeat as soon as it appends one byte beyond the configured cap.
-	retainedBytes := maxBytes * 3 / 4
-	start := info.Size() - retainedBytes
-	if start < 0 {
-		start = 0
-	}
-
-	if _, err := file.Seek(start, 0); err != nil {
+	file, err := openCappedLogWriter(path, maxBytes)
+	if err != nil {
 		return err
 	}
+	_, err = fmt.Fprintf(file, "[stack] at=%s "+format+"\n", append([]any{time.Now().Format(time.RFC3339Nano)}, args...)...)
+	return errors.Join(err, file.Close())
+}
 
-	buf := bytes.NewBuffer(make([]byte, 0, maxBytes))
-	if _, err := buf.ReadFrom(file); err != nil {
-		return err
+func errorText(err error) string {
+	if err == nil {
+		return ""
 	}
-
-	return os.WriteFile(path, buf.Bytes(), 0o600)
+	return err.Error()
 }

@@ -246,6 +246,7 @@ func TestSanitizeLogLine(t *testing.T) {
 		{"trailing carriage return", "done\r", "done"},
 		{"tab stops", "a\tbc\td", "a       bc      d"},
 		{"tab after wide rune", "界\tx", "界      x"},
+		{"tab after emoji sequence", "👩‍💻\tx", "👩‍💻      x"},
 		{"controls", "a\x07b\x08c\x00d", "abcd"},
 		{"wide runes kept", "界 ➜ 🚀", "界 ➜ 🚀"},
 	} {
@@ -292,12 +293,10 @@ func backgroundCells(line string) []bool {
 		if strings.HasPrefix(line, "\x1b[") {
 			end := strings.IndexByte(line, 'm')
 			for _, param := range sgrParams(line[2:end]) {
-				switch {
-				case param == "0" || param == "":
+				switch param {
+				case "0", "", "49":
 					bg = false
-				case param == "49":
-					bg = false
-				case param == "48":
+				case "48":
 					bg = true
 				}
 			}
@@ -340,4 +339,44 @@ func withColorProfile(t *testing.T, profile termenv.Profile) {
 	t.Cleanup(func() {
 		lipgloss.SetDefaultRenderer(previous)
 	})
+}
+
+func TestDisplayFieldsCannotInjectTerminalRows(t *testing.T) {
+	withColorProfile(t, termenv.Ascii)
+	for _, width := range []int{50, 100} {
+		m := newFakeModel()
+		m.width, m.height = width, 28
+		m.title = "Title\npart two"
+		m.logDir = "my\tlogs\nnext"
+		s := m.selectedState()
+		s.config.Name = "DB\n\x1b[2Kmore"
+		s.config.LogFile = "file\nname.log"
+		s.config.Ports = []string{"123\n456"}
+		f := m.frame()
+		view := m.View()
+		if strings.ContainsAny(view, "\x1b\t\r") || strings.Count(view, "\n")+1 != len(f.lines) {
+			t.Fatalf("%d: controls escaped into display:\n%s", width, view)
+		}
+		y := rowOf(f, m.selected)
+		if y < 0 || !strings.Contains(f.lines[y], "DB · more") {
+			t.Fatalf("%d: row map drifted:\n%s", width, view)
+		}
+	}
+}
+
+func TestCompactRowMarksClippedPID(t *testing.T) {
+	m := newFakeModel()
+	s := m.selectedState()
+	s.pid = 12345
+	m.width, m.height = 50, 10
+	f := m.frame()
+	row := f.lines[rowOf(f, m.selected)]
+	if !strings.HasSuffix(row, "pid=12345") {
+		t.Fatalf("expected visible PID, got %q", row)
+	}
+	m.width = ansi.StringWidth(row) - 1
+	f = m.frame()
+	if row = f.lines[rowOf(f, m.selected)]; !strings.HasSuffix(row, "pid=123…") {
+		t.Fatalf("unmarked partial PID in %q", row)
+	}
 }

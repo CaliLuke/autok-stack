@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"os"
 	"os/exec"
@@ -28,8 +29,8 @@ func TestRegistryRecoversTokenVerifiedGroupAfterSupervisorLoss(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	waitDone := make(chan error, 1)
-	go func() { waitDone <- cmd.Wait() }()
+	waitDone := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(waitDone) }()
 	t.Cleanup(func() {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		select {
@@ -42,8 +43,6 @@ func TestRegistryRecoversTokenVerifiedGroupAfterSupervisorLoss(t *testing.T) {
 		PID:       cmd.Process.Pid,
 		PGID:      cmd.Process.Pid,
 		Token:     token,
-		Command:   []string{"sh", "-c", "while :; do sleep 1; done"},
-		WorkDir:   t.TempDir(),
 		LogFile:   filepath.Join(t.TempDir(), "app.log"),
 		StartedAt: time.Now(),
 	}); err != nil {
@@ -78,23 +77,37 @@ func TestRegistryNeverKillsReusedProcessGroupWithoutToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("sh", "-c", "sleep 30")
+	token, err := newProcessOwnerToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The leader's longer token and an exact token in another member
+	// must both fail to establish ownership of the group.
+	cmd := exec.Command("sh", "-c", "sleep 30 & wait", serviceWrapperArg, token+"ff")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	waitDone := make(chan error, 1)
-	go func() { waitDone <- cmd.Wait() }()
+	waitDone := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(waitDone) }()
 	defer func() {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		<-waitDone
+	}()
+	member := exec.Command("sh", "-c", "sleep 30 & wait", serviceWrapperArg, token)
+	member.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: cmd.Process.Pid}
+	if err := member.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = member.Process.Kill()
+		_ = member.Wait()
 	}()
 	if err := registry.register(processRecord{
 		Key:       "app",
 		PID:       cmd.Process.Pid,
 		PGID:      cmd.Process.Pid,
-		Token:     "token-that-is-not-in-the-process-environment",
-		Command:   []string{"sh", "-c", "sleep 30"},
+		Token:     token,
 		StartedAt: time.Now(),
 	}); err != nil {
 		t.Fatal(err)
@@ -123,7 +136,11 @@ func TestPortConflictDoesNotTerminateUnrelatedListener(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
+	defer func() {
+		if err := listener.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
 
 	err = ensurePortsAvailable(context.Background(), serviceConfig{Key: "app", Ports: []string{port}})
@@ -161,8 +178,8 @@ func TestPortConflictReclaimsOnlyTokenVerifiedStackGroup(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	waitDone := make(chan error, 1)
-	go func() { waitDone <- cmd.Wait() }()
+	waitDone := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(waitDone) }()
 	t.Cleanup(func() {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		select {
@@ -180,7 +197,6 @@ func TestPortConflictReclaimsOnlyTokenVerifiedStackGroup(t *testing.T) {
 		PID:       cmd.Process.Pid,
 		PGID:      cmd.Process.Pid,
 		Token:     token,
-		Command:   []string{python, "-m", "http.server", port},
 		StartedAt: time.Now(),
 	}); err != nil {
 		t.Fatal(err)
@@ -233,12 +249,46 @@ func TestPrepareLogsPreservesOnePreviousSession(t *testing.T) {
 
 func TestCorruptRegistryFailsClosed(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "processes.json")
-	if err := os.WriteFile(path, []byte("not-json"), 0o600); err != nil {
+	for _, raw := range []string{"not-json", "null", ""} {
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := openProcessRegistry(path)
+		if err == nil || !strings.Contains(err.Error(), "confirming no stack-owned processes remain") {
+			t.Fatalf("corrupt registry %q error = %v", raw, err)
+		}
+	}
+}
+
+func TestRegistryRejectsInvalidOwnership(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "processes.json")
+	registry, err := openProcessRegistry(path)
+	if err != nil {
 		t.Fatal(err)
 	}
-	_, err := openProcessRegistry(path)
-	if err == nil || !strings.Contains(err.Error(), "confirming no stack-owned processes remain") {
-		t.Fatalf("corrupt registry error = %v", err)
+	token, err := newProcessOwnerToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []processRecord{
+		{Key: "a", PID: 1, PGID: 1, Token: token},
+		{Key: "a", PID: 123, PGID: 124, Token: token},
+		{Key: "a", PID: 123, PGID: 123, Token: token[:8]},
+		{Key: "a", PID: 123, PGID: 123, Token: strings.Repeat("z", len(token))},
+	} {
+		if err := registry.register(bad); err == nil {
+			t.Fatalf("registered invalid record %+v", bad)
+		}
+		raw, err := json.Marshal(map[string]processRecord{bad.Key: bad})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := openProcessRegistry(path); err == nil {
+			t.Fatalf("loaded invalid record %+v", bad)
+		}
 	}
 }
 
@@ -272,5 +322,20 @@ func TestPrepareLogsReportsUnwritablePath(t *testing.T) {
 	err := prepareLogs([]serviceConfig{{Key: "app", LogFile: path}})
 	if err == nil || !strings.Contains(err.Error(), "create app log") {
 		t.Fatalf("prepareLogs error = %v", err)
+	}
+}
+
+func TestListenerInspectionCancelsHelperGroup(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "lsof"), []byte("#!/bin/sh\nsleep 3 & wait\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := listeningPortOwners(ctx, []string{"8080"})
+	if err != context.DeadlineExceeded || time.Since(start) > time.Second {
+		t.Fatalf("listener inspection took %s, error = %v", time.Since(start), err)
 	}
 }

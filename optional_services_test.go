@@ -335,8 +335,10 @@ func TestShutdownCleansUpUnconsumedOptionalStart(t *testing.T) {
 	m = updated.(model)
 	m.Update(result) // Shutdown discards results; the tracker still owns the child.
 	ready := shutdown().(shutdownReadyMsg)
-	if ready.pendingErr != nil {
-		t.Fatal(ready.pendingErr)
+	updated, _ = m.Update(ready)
+	m = updated.(model)
+	if err := finishShutdown(m.shutdownCh); err != nil {
+		t.Fatal(err)
 	}
 	if !result.next.process.stopped.Load() {
 		t.Fatal("shutdown leaked the pending optional process")

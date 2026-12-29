@@ -197,7 +197,7 @@ func TestBootGroupsComposeServicesByProject(t *testing.T) {
 	}
 	// One batched call covers the project; each service then checks only its
 	// own containers' readiness.
-	if batched := strings.Count(string(calls), "ps --format json postgres typedb"); batched != 1 {
+	if batched := strings.Count(string(calls), "ps --all --format json postgres typedb"); batched != 1 {
 		t.Fatalf("batched project calls = %d, want one:\n%s", batched, calls)
 	}
 	if strings.Contains(string(calls), " up ") {
@@ -215,4 +215,17 @@ func testBootService(tempDir, key, readyURL string) serviceConfig {
 		ReadyURL:         readyURL,
 		ReadinessTimeout: time.Second,
 	}
+}
+
+// bootServices is the synchronous test/compatibility wrapper around the
+// production streaming boot path.
+func bootServices(ctx context.Context, configs []serviceConfig, exitCh chan<- processExitMsg, maxLogBytes int64) (map[string]*serviceState, []string, bool) {
+	services, order, results, done := beginBootServices(ctx, nil, configs, exitCh, maxLogBytes)
+	failed := false
+	for result := range results {
+		services[result.key] = result.state
+		failed = failed || result.err != nil
+	}
+	<-done
+	return services, order, failed
 }

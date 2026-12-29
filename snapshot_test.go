@@ -10,7 +10,6 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 	"github.com/muesli/termenv"
 )
 
@@ -21,7 +20,7 @@ import (
 // Run with: go test -run TestUISnapshot -v
 func TestUISnapshot(t *testing.T) {
 	// Force ASCII renderer so output is human-readable when we cat the files.
-	lipgloss.SetDefaultRenderer(lipgloss.NewRenderer(os.Stderr, termenv.WithProfile(termenv.Ascii)))
+	withColorProfile(t, termenv.Ascii)
 
 	cases := []struct {
 		name   string
@@ -33,6 +32,13 @@ func TestUISnapshot(t *testing.T) {
 		{name: "medium-healthy", width: 100, height: 28},
 		{name: "narrow-healthy", width: 70, height: 20},
 		{name: "compact-fallback", width: 50, height: 10},
+		{name: "compact-failed", width: 50, height: 10, mutate: func(m *model) {
+			optionalScene(m)
+			state := m.selectedState()
+			state.inactive = false
+			state.exitErr = fmt.Errorf("dependency server failed: readiness timeout")
+			m.anyExited = true
+		}},
 		{name: "wide-links", width: 140, height: 40, mutate: linkScene},
 		{name: "narrow-links", width: 70, height: 20, mutate: linkScene},
 		{name: "compact-links", width: 50, height: 10, mutate: linkScene},
@@ -87,7 +93,6 @@ func TestUISnapshot(t *testing.T) {
 			m.services["server"].stoppedAt = time.Now()
 			m.services["frontend"].restarting = true
 			m.services["admin"].running = false
-			m.services["admin"].composeDown = true
 			m.anyExited = true
 		}},
 		{name: "wide-spinner-frame-5", width: 140, height: 40, mutate: func(m *model) {

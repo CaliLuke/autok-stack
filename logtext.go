@@ -2,6 +2,8 @@ package main
 
 import (
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/x/ansi"
 )
@@ -17,8 +19,11 @@ const tabWidth = 8
 // cells their width reports. Terminal control output (colors, cursor moves,
 // progress-bar carriage returns, tabs) would otherwise move the cursor or
 // overrun the panel border once drawn inside the dashboard.
-func sanitizeLogText(text string) []string {
-	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+func sanitizeLogText(text string, maxLines int) []string {
+	lines := strings.Split(text, "\n")
+	if maxLines > 0 && len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
 	for i, line := range lines {
 		lines[i] = sanitizeLogLine(line)
 	}
@@ -33,28 +38,39 @@ func sanitizeLogLine(line string) string {
 	if i := strings.LastIndexByte(line, '\r'); i >= 0 {
 		line = line[i+1:]
 	}
-	line = ansi.Strip(line)
-	var b strings.Builder
-	col := 0
-	for _, r := range line {
-		switch {
-		case r == '\t':
-			pad := tabWidth - col%tabWidth
-			b.WriteString(strings.Repeat(" ", pad))
-			col += pad
-		case r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0):
-			continue
-		default:
-			b.WriteRune(r)
-			col += ansi.StringWidth(string(r))
-		}
+	if strings.IndexFunc(line, unicode.IsControl) < 0 && utf8.ValidString(line) {
+		return line
 	}
-	return b.String()
+	line = strings.Map(func(r rune) rune {
+		if r != '\t' && unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, ansi.Strip(line))
+	if !strings.ContainsRune(line, '\t') {
+		return line
+	}
+	// A tab always lands on a multiple of tabWidth. Measure whole grapheme
+	// clusters between tabs, including emoji made up of several runes.
+	var b strings.Builder
+	for {
+		segment, rest, found := strings.Cut(line, "\t")
+		b.WriteString(segment)
+		if !found {
+			return b.String()
+		}
+		b.WriteString(strings.Repeat(" ", tabWidth-ansi.StringWidth(segment)%tabWidth))
+		line = rest
+	}
 }
 
 // singleLine folds multi-line messages, such as joined errors, onto one row.
 func singleLine(text string) string {
-	lines := sanitizeLogText(strings.TrimSpace(text))
+	text = strings.TrimSpace(text)
+	if !strings.ContainsRune(text, '\n') {
+		return strings.TrimSpace(sanitizeLogLine(text))
+	}
+	lines := sanitizeLogText(text, 0)
 	kept := lines[:0]
 	for _, line := range lines {
 		if line = strings.TrimSpace(line); line != "" {

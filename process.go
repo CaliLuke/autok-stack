@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -37,13 +39,14 @@ func startServiceContext(ctx context.Context, cfg serviceConfig, exitCh chan<- p
 		}
 	}
 
-	ownerToken, err := newProcessOwnerToken()
-	if err != nil {
-		_ = logFile.Close()
-		return nil, fmt.Errorf("create process ownership token: %w", err)
-	}
-	command := append([]string(nil), cfg.Command...)
+	var ownerToken string
+	command := cfg.Command
 	if cfg.registry != nil {
+		ownerToken, err = newProcessOwnerToken()
+		if err != nil {
+			_ = logFile.Close()
+			return nil, fmt.Errorf("create process ownership token: %w", err)
+		}
 		executable, err := os.Executable()
 		if err != nil {
 			_ = logFile.Close()
@@ -59,31 +62,19 @@ func startServiceContext(ctx context.Context, cfg serviceConfig, exitCh chan<- p
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = processPipeDrainTimeout
 
-	if err := cmd.Start(); err != nil {
+	process := &serviceProcess{exited: make(chan struct{}), died: make(chan struct{})}
+	if cfg.registry != nil {
+		err = startRegisteredCommand(ctx, cmd, cfg, ownerToken, process.died)
+	} else {
+		err = cmd.Start()
+	}
+	if err != nil {
 		_ = logFile.Close()
 		return nil, err
 	}
-	if cfg.registry != nil {
-		record := processRecord{
-			Key:       cfg.Key,
-			PID:       cmd.Process.Pid,
-			PGID:      cmd.Process.Pid,
-			Token:     ownerToken,
-			Command:   append([]string(nil), cfg.Command...),
-			WorkDir:   cfg.WorkDir,
-			LogFile:   cfg.LogFile,
-			StartedAt: time.Now(),
-		}
-		if err := cfg.registry.register(record); err != nil {
-			_ = stopProcessGroup(cmd.Process.Pid)
-			_ = cmd.Wait()
-			_ = logFile.Close()
-			return nil, fmt.Errorf("record process ownership: %w", err)
-		}
-	}
 	_, _ = fmt.Fprintf(logFile, "[stack] started pid=%d generation=%d at=%s\n", cmd.Process.Pid, generation, time.Now().Format(time.RFC3339Nano))
 
-	process := &serviceProcess{pid: cmd.Process.Pid, exited: make(chan struct{})}
+	process.pid = cmd.Process.Pid
 	state := &serviceState{
 		config:     cfg,
 		process:    process,
@@ -93,29 +84,108 @@ func startServiceContext(ctx context.Context, cfg serviceConfig, exitCh chan<- p
 		generation: generation,
 	}
 
-	go func(key, token string, child *exec.Cmd, file *cappedLogWriter, generation uint64) {
-		err := child.Wait()
-		// WaitDelay guarantees inherited output pipes cannot postpone cleanup.
+	go func() {
+		err := cmd.Wait()
+		if cfg.registry == nil {
+			close(process.died)
+		}
+		// WaitDelay bounds draining if a descendant inherited the pipe.
 		cleanupErr := process.stopGroup()
-		err = errors.Join(err, cleanupErr)
-		if closeErr := file.Close(); closeErr != nil && err == nil {
-			err = closeErr
+		if cleanupErr == nil && cfg.registry != nil {
+			cleanupErr = cfg.registry.removeIfMatch(cfg.Key, process.pid, ownerToken)
 		}
-		_ = appendSupervisorEvent(cfg.LogFile, "process exited pid=%d generation=%d error=%q", child.Process.Pid, generation, errorText(err))
-		if cfg.registry != nil {
-			if cleanupErr == nil {
-				cleanupErr = cfg.registry.removeIfMatch(key, child.Process.Pid, token)
-			}
-			if cleanupErr != nil {
-				err = errors.Join(err, cleanupErr)
-				_ = appendSupervisorEvent(cfg.LogFile, "process cleanup failed pid=%d generation=%d error=%q", child.Process.Pid, generation, cleanupErr.Error())
-			}
+		if cleanupErr != nil {
+			err = errors.Join(err, fmt.Errorf("process cleanup failed: %w", cleanupErr))
 		}
+		_, _ = fmt.Fprintf(logFile, "[stack] at=%s process exited pid=%d generation=%d error=%q\n", time.Now().Format(time.RFC3339Nano), process.pid, generation, errorText(err))
+		closeErr := logFile.Close()
+		process.cleanupErr = errors.Join(cleanupErr, closeErr)
+		err = errors.Join(err, closeErr)
 		close(process.exited)
-		exitCh <- processExitMsg{key: key, pid: child.Process.Pid, generation: generation, err: err}
-	}(cfg.Key, ownerToken, cmd, logFile, generation)
+		exitCh <- processExitMsg{key: cfg.Key, pid: process.pid, generation: generation, err: err}
+	}()
 
 	return state, nil
+}
+
+// The wrapper waits for a byte on stdin before launching the command. If the
+// supervisor dies before the registry is durable, EOF leaves no orphan. FD 3
+// reports exec success so dependencies never start behind a missing command.
+func startRegisteredCommand(ctx context.Context, cmd *exec.Cmd, cfg serviceConfig, token string, died chan struct{}) (launchErr error) {
+	status, report, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if launchErr != nil {
+			_ = status.Close()
+		}
+	}()
+	cmd.ExtraFiles = []*os.File{report}
+	gate, err := cmd.StdinPipe()
+	if err != nil {
+		_ = report.Close()
+		return err
+	}
+	err = cmd.Start()
+	_ = report.Close()
+	if err != nil {
+		_ = gate.Close()
+		return err
+	}
+	pid := cmd.Process.Pid
+	record := processRecord{Key: cfg.Key, PID: pid, PGID: pid, Token: token, LogFile: cfg.LogFile, StartedAt: time.Now()}
+	if err := cfg.registry.register(record); err != nil {
+		_ = gate.Close()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return fmt.Errorf("record process ownership: %w", err)
+	}
+	err = ctx.Err()
+	if err == nil {
+		_, err = gate.Write([]byte{1})
+	}
+	_ = gate.Close()
+	if err == nil {
+		// After granting permission, wait for exec before honoring a quit.
+		// Otherwise SIGTERM can reach only the wrapper, missing the child.
+		handshake, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		stop := context.AfterFunc(handshake, func() { _ = status.Close() })
+		var ack [1]byte
+		_, err = io.ReadFull(status, ack[:])
+		if !stop() {
+			err = handshake.Err()
+		}
+		if err == nil && ack[0] != 1 {
+			// The wrapper reports an exec error only if no child was created.
+			_ = cmd.Wait()
+			return errors.Join(fmt.Errorf("could not launch %s (see %s)", cfg.Command[0], cfg.LogFile), cfg.registry.removeIfMatch(cfg.Key, pid, token))
+		}
+		if err == nil {
+			// FD 3 is held only by the wrapper, never by grandchildren.
+			// EOF signals death even while cmd.Wait drains inherited stdout.
+			go func() {
+				_, _ = status.Read(ack[:])
+				close(died)
+				_ = status.Close()
+			}()
+			return nil
+		}
+	}
+	// No successful start was reported. Reap concurrently while stopping
+	// the group so a zombie cannot consume the entire grace period.
+	reaped := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(reaped) }()
+	cleanupErr := stopProcessGroup(pid)
+	<-reaped
+	if errors.Is(cleanupErr, syscall.EPERM) && errors.Is(syscall.Kill(-pid, 0), syscall.ESRCH) {
+		cleanupErr = nil
+	}
+	if cleanupErr == nil {
+		cleanupErr = cfg.registry.removeIfMatch(cfg.Key, pid, token)
+	}
+	return errors.Join(fmt.Errorf("launch %s (see %s): %w", cfg.Command[0], cfg.LogFile, err), cleanupErr)
 }
 
 // runServiceWrapper keeps a stack-owned, token-identifiable process as the
@@ -132,11 +202,23 @@ func runServiceWrapper(command []string) int {
 	}
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, wrapperForwardedSignals...)
+	report := os.NewFile(3, "launch status")
+	syscall.CloseOnExec(3)
+	var permit [1]byte
+	if _, err := io.ReadFull(os.Stdin, permit[:]); err != nil || permit[0] != 1 {
+		return 127
+	}
 	child := exec.Command(command[0], command[1:]...)
-	child.Stdin = os.Stdin
 	child.Stdout = os.Stdout
 	child.Stderr = os.Stderr
-	err := child.Run()
+	err := child.Start()
+	if err == nil {
+		_, _ = report.Write([]byte{1})
+		err = child.Wait()
+	} else {
+		_, _ = report.Write([]byte{0})
+	}
+	_ = report.Close()
 	signal.Stop(signals)
 	if err == nil {
 		return 0
@@ -171,8 +253,8 @@ var wrapperForwardedSignals = []os.Signal{syscall.SIGTERM, syscall.SIGINT, sysca
 // stopProcessGroup sends SIGTERM, waits out the graceful period, and only
 // then escalates to SIGKILL.
 func stopProcessGroup(pid int) error {
-	if pid <= 0 {
-		return nil
+	if pid <= 1 || pid > math.MaxInt32 {
+		return fmt.Errorf("invalid process group %d", pid)
 	}
 
 	if err := syscall.Kill(-pid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {

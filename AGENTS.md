@@ -8,10 +8,16 @@ This file is for agents working on the autok-stack code. See [`README.md`](./REA
 
 | Path | Role |
 |---|---|
-| `main.go` | Entry point, `model` struct, all TUI rendering (`frame`, `renderDashboard`, `renderHero`, `serviceListRows`, `renderFocusLine`, `renderLogPanel`, `renderCompactFallback`), styles, process management, podman-compose handling, singleton lock. |
+| `main.go`, `singleton.go` | CLI entry point, signal forwarding, repository and log directory locks. |
+| `model.go`, `input.go` | Bubble Tea message dispatch, scheduling, keyboard and mouse handling. |
+| `dashboard.go`, `styles.go`, `links.go` | Frame layout, service status, styling and visible log URLs. |
+| `service.go`, `boot.go`, `service_start.go`, `restart.go` | Service state, dependency ordering, manual starts and generation changes. |
+| `process.go`, `process_lifecycle.go`, `shutdown.go` | Launch handshake, process ownership, pending results and dependency-ordered cleanup. |
+| `compose.go`, `readiness.go`, `health.go`, `port_allocation.go` | Compose commands and status, startup probes, liveness and port assignment. |
+| `logs.go` | Log preparation, rotation, capping, supervisor events and tail reads. |
 | `logtext.go` | Log text sanitization for display and the shared log-tail length. |
 | `layout_test.go` | Frame-fit, height-degradation, background-continuity, and sanitization invariants. |
-| `process_registry.go` | Token-verified process ownership, stale-group recovery, safe port-conflict inspection, and supervisor log events. |
+| `process_registry.go` | Token-verified process ownership, stale-group recovery, safe port-conflict inspection. |
 | `config.go` | TOML schema (`fileConfig`, `stackBlock`, `serviceBlock`), `loadConfig(start)` which walks up from `start` to find `stack.toml`, conversion to `[]serviceConfig`. |
 | `snapshot_test.go` | UI snapshot harness for headless polish. Driven by the `tui-snapshot-iteration` skill. |
 | `scripts/install` | Build + write `~/.local/bin/stack`. |
@@ -45,19 +51,16 @@ rendered string of `model.View()` rather than runtime process behavior.
 
 ### Adding or amending a service-state visual
 
-Two places carry the glyph/label switch — keep them in sync:
-
-- `statusChip(state, width, selected)` in `main.go` — the dashboard chip
-- `compactStatus(state, frame)` in `main.go` — the compact fallback view's plain-text status
+Edit `model.serviceStatus` in `dashboard.go`. It supplies the label for both the dashboard chip and compact fallback, plus the chip style.
 
 After the code edit, add or amend a scene in `snapshot_test.go` that exercises the new state (set the relevant `state.*` fields on a fake service in `newFakeModel()`), then `go test -run TestUISnapshot -v` and read `.tmp/snapshots/`.
 
 ### Adding a config field
 
 1. Add the field to `serviceBlock` in `config.go` with its `toml:"..."` tag.
-2. Add to `serviceConfig` in `main.go` (the runtime struct).
+2. Add to `serviceConfig` in `service.go` (the runtime struct).
 3. Wire through `buildServiceConfig` in `config.go` — parse, validate, default.
-4. Consume wherever needed in `main.go`.
+4. Use the field in the relevant subsystem.
 
 If the field affects layout or a chip's appearance, also extend the snapshot test.
 
@@ -81,8 +84,8 @@ If the field affects layout or a chip's appearance, also extend the snapshot tes
 
 - **Fast tick is conditional.** A 100ms `spinnerTickCmd` runs only when `anyAnimating()` is true (something is `starting`, `restarting`, or `stopping`). Otherwise it falls back to a 500ms heartbeat so animation resumes promptly once state changes. Don't make this always-on; redrawing a 7-row dashboard 10 times a second is cheap but pointless.
 - **Shutdown stays inside the TUI.** The first quit request cancels boot/restart work, streams `kept` / `stopping` / `stopped` progress through Bubble Tea, and exits only after the completion frame renders. Keep the post-`program.Run` shutdown call as an idempotent safety fallback for terminal errors and second-quit escape.
-- **Compose services persist across stack quits.** `shutdownServices` skips anything where `cfg.isComposeService()` is true. Intentional — quitting the dashboard should not tear down Postgres/TypeDB. Don't add SIGTERM-on-quit for compose without an explicit user request.
-- **Singleton lock**: `.tmp/dev-stack/stack.pid` at the consumer repo's root. `isLiveStackProcess(pid)` checks both that the PID is alive AND that its `comm` ends in `stack`, to avoid PID-collision false positives. A false positive only delays a manual override; a false negative would let two stacks fight over the same ports.
+- **Compose services persist across stack quits.** `beginShutdownServices` skips anything where `cfg.isComposeService()` is true. Intentional — quitting the dashboard should not tear down Postgres/TypeDB. Don't add SIGTERM-on-quit for compose without an explicit user request.
+- **Singleton lock**: `.tmp/dev-stack/stack.pid` at the consumer repo's root. `isLiveStackProcess(pid)` checks both that the PID is alive AND that its executable name is `stack` or `autok-stack`, to avoid PID-collision false positives. A false positive only delays a manual override; a false negative would let two stacks fight over the same ports.
 - **Chip vs badge styles are split.** Row chips use `chipUp/Warn/Down/Danger` (foreground only — sits cleanly on the row's background, including the selected-row tint). The hero count badge uses `badgeHealthy/Warn/Danger` (background pill, more visual weight). Don't reuse one for the other or contrast breaks.
 - **Hero adapts to health.** `heroHealthy` and `heroDegraded` differ only in border color (accent green vs danger red). `renderHero` picks based on `m.anyExited`. Don't add more hero variants without a corresponding state change in the model.
 - **Auto-restart is opt-in.** A service must declare `auto_restart = true` in its TOML block. Default is off — a service that exits stays exited so the user sees the failure rather than a flapping restart loop. Exponential backoff caps at 30s.

@@ -242,3 +242,70 @@ env = { API_URL = "http://localhost:{{port:server:8000}}" }
 		t.Fatal("port templates were not preserved")
 	}
 }
+
+func TestInvalidNearestConfigDoesNotLaunchFallback(t *testing.T) {
+	project, fallback := t.TempDir(), t.TempDir()
+	writeStackConfig(t, fallback, "[[service]]\nkey='other'\ncommand=['app']")
+	t.Setenv(defaultDirEnv, fallback)
+	if err := os.Symlink("missing", filepath.Join(project, configFileName)); err != nil {
+		t.Fatal(err)
+	}
+	if path, err := findConfigFile(project); err == nil || !strings.Contains(err.Error(), project) {
+		t.Fatalf("broken project config resolved to %q with %v", path, err)
+	}
+}
+
+func TestRejectsAmbiguousOrInvalidServiceSettings(t *testing.T) {
+	for _, tc := range []struct{ setting, want string }{
+		{"command=['app']\nauto_start=false", "auto_start"},
+		{"command=['app']\ncompose_file='project.yml'\ncompose_services=['db']", "cannot be combined"},
+		{"command=['']", "command"},
+		{"compose_file='project.yml'\ncompose_services=['--help']", "invalid compose service"},
+		{"command=['app']\nready_url='http://:8080/'", "ready_url"},
+		{"command=['app']\nlive_url='http://localhost:65536/'", "live_url"},
+		{"command=['app']\nlive_url='http://localhost:/'", "live_url"},
+		{"command=['app']\nlog_file='../../stack.toml'", "log_file"},
+	} {
+		t.Run(tc.setting, func(t *testing.T) {
+			dir := t.TempDir()
+			writeStackConfig(t, dir, "[[service]]\nkey='app'\n"+tc.setting)
+			if _, err := loadConfig(dir); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestAbsoluteLogPathCannotAliasAnotherLog(t *testing.T) {
+	dir := t.TempDir()
+	writeStackConfig(t, dir, `[[service]]
+key='one'
+command=['app']
+[[service]]
+key='two'
+command=['app']
+log_file='`+dir+`/.tmp/dev-stack/./one.log.previous'
+`)
+	if _, err := loadConfig(dir); err == nil || !strings.Contains(err.Error(), "collides") {
+		t.Fatalf("log alias accepted: %v", err)
+	}
+}
+
+func TestComposeExecutableResolvesAtProjectRoot(t *testing.T) {
+	dir := t.TempDir()
+	writeStackConfig(t, dir, `[stack]
+compose_command = ["./bin/compose", "-p", "test"]
+[[service]]
+key = "db"
+work_dir = "backend"
+compose_file = "backend/compose.yml"
+compose_services = ["db"]
+`)
+	cfg, err := loadConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.composeCommand[0] != filepath.Join(dir, "bin/compose") {
+		t.Fatalf("wrong compose executable: %v", cfg.composeCommand)
+	}
+}

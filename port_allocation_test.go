@@ -24,7 +24,7 @@ func TestPortServerHelper(t *testing.T) {
 		port = custom
 	}
 	if err := http.ListenAndServe("127.0.0.1:"+port, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, "service on "+port)
+		_, _ = fmt.Fprint(w, "service on "+port)
 	})); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -180,7 +180,7 @@ func TestPortChangeRefreshesRunningConsumer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer thief.Close()
+	defer func() { _ = thief.Close() }()
 	replacement, err := p.prepare(context.Background(), "app")
 	if err != nil {
 		t.Fatal(err)
@@ -188,7 +188,7 @@ func TestPortChangeRefreshesRunningConsumer(t *testing.T) {
 	if replacement.Ports[0] == app.Ports[0] || !p.changed(client) {
 		t.Fatal("consumer did not notice reassignment")
 	}
-	m := model{services: map[string]*serviceState{"app": {config: replacement, running: true}, "client": {config: client, running: true}}, runtimeCtx: context.Background(), operations: newOperationTracker(), healthBusy: true}
+	m := model{order: []string{"app", "client"}, services: map[string]*serviceState{"app": {config: replacement, running: true}, "client": {config: client, running: true}}, runtimeCtx: context.Background(), operations: newOperationTracker(), healthBusy: true}
 	m.Update(tickMsg(time.Now()))
 	if !m.services["client"].restarting {
 		t.Fatal("running consumer was not scheduled for restart")
@@ -248,7 +248,7 @@ func TestPortPlanDetectsIPv6Listener(t *testing.T) {
 	if err != nil {
 		t.Skipf("IPv6 unavailable: %v", err)
 	}
-	defer listener.Close()
+	defer func() { _ = listener.Close() }()
 	port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
 	cfg, err := newPortPlan([]serviceConfig{{Key: "app", Ports: []string{port}, Command: []string{"app"}}}).prepare(context.Background(), "app")
 	if err != nil {
@@ -281,7 +281,7 @@ func TestRestartReassignsPortTakenWhileServiceWasStopped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer thief.Close()
+	defer func() { _ = thief.Close() }()
 	tracker := newOperationTracker()
 	result := restartServiceCmd(context.Background(), tracker, cfg.Key, state.config, nil, 2, 1024*1024, exits)().(restartResultMsg)
 	if result.next != nil {
@@ -318,4 +318,38 @@ func TestPortPlanLeavesUnrelatedRegistryListenerRunning(t *testing.T) {
 		t.Fatal("unrelated listener was disrupted:", err)
 	}
 	_ = conn.Close()
+}
+
+func TestPortAllocationPublishesOnlyCompleteAssignments(t *testing.T) {
+	_, one := occupiedTestPort(t)
+	_, two := occupiedTestPort(t)
+	cfg := serviceConfig{Key: "multi", Ports: []string{one, two}, Command: []string{"app", "--first", "{{port}}"}}
+	p := newPortPlan([]serviceConfig{cfg})
+	if _, err := p.prepare(context.Background(), cfg.Key); err == nil {
+		t.Fatal("unbound second port was accepted")
+	}
+	if p.assigned[cfg.Key][0] != one {
+		t.Fatal("failed allocation published a changed first port")
+	}
+}
+
+func TestExplicitPortOverrideRequiresBindingWhenOccupied(t *testing.T) {
+	_, port := occupiedTestPort(t)
+	cfg := serviceConfig{Key: "app", Ports: []string{port}, Command: []string{"app"}, Env: map[string]string{"PORT": port}}
+	if _, err := newPortPlan([]serviceConfig{cfg}).prepare(context.Background(), cfg.Key); err == nil || !strings.Contains(err.Error(), "bind it") {
+		t.Fatalf("stale PORT override accepted: %v", err)
+	}
+}
+
+func TestHealthURLPortAndQueryReferencesResolveIndependently(t *testing.T) {
+	cfg := serviceConfig{Key: "app", Ports: []string{"8080"}, ReadyURL: "http://LOCALHOST:8080/ready?db={{port:db:8080}}", LiveURL: "http://localhost:{{port:db:8080}}/live"}
+	p := newPortPlan([]serviceConfig{cfg, {Key: "db", Ports: []string{"8080"}}})
+	p.assigned["app"][0] = "8081"
+	next, err := p.resolve(cfg.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.ReadyURL != "http://LOCALHOST:8081/ready?db=8080" || next.LiveURL != "http://localhost:8080/live" {
+		t.Fatalf("resolved ready=%q live=%q", next.ReadyURL, next.LiveURL)
+	}
 }

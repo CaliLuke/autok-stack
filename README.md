@@ -51,14 +51,11 @@ export STACK_DEFAULT_DIR="$HOME/code/myproject"
 
 The nearest `stack.toml` still wins when you are inside another stack-managed repo.
 
-### Dashboard keys
-
-Press `i` to open the information screen, which currently shows the running
-binary version. Press `i` again or `Esc` to return to the dashboard.
-
 ## Config — `stack.toml`
 
-All non-absolute paths are resolved relative to the directory containing `stack.toml`. `log_file` is always relative to `log_dir`.
+Stack resolves relative paths from the directory containing `stack.toml`, except for `log_file` (relative to `log_dir`) and a relative service executable such as `./dev.sh` (relative to `work_dir`). Bare commands use `PATH`.
+
+Stack rejects unknown settings, ambiguous command and Compose definitions, and conflicting log paths. Give each stack its own log directory. Each service needs a separate regular log file and rotation target. Symlinks and shared hard links are rejected for these files.
 
 ```toml
 [stack]
@@ -125,10 +122,12 @@ If you omit `autostart`, the service starts automatically.
 ### Process supervision
 
 Every command service starts behind a stack-owned process-group leader with a
-random ownership token recorded in `.tmp/dev-stack/processes.json`. After an
+random ownership token recorded in `processes.json` inside the log directory.
+The wrapper waits for registration and confirms that the command launched
+before Stack checks readiness or starts dependent services. After an
 unclean supervisor exit, the next stack instance reclaims a surviving group only
 when that leader still presents the exact token in its process identity. PID or
-command-name matches alone are never used as proof. If an unrelated process owns a declared command-service port, stack selects a free port.
+command-name matches alone are never used as proof of group ownership. If an unrelated process owns a declared command-service port, stack selects a free port.
 It leaves the unrelated process running. The legacy `cleanup_patterns` option
 is rejected because its broad `pkill -f` behavior cannot establish ownership.
 
@@ -136,15 +135,18 @@ Services whose dependencies are ready start concurrently. A failed service only
 blocks entries that name it in `depends_on`; unrelated services continue booting
 and failures remain visible in the dashboard for manual restart. A `ready_url`
 is authoritative during startup when configured. Compose services are ready
-once their containers run and, when they declare a healthcheck, report healthy.
+once all replicas run and, when they declare a healthcheck, report healthy.
+One-off Compose jobs are excluded. The Compose CLI must support `ps --all --format json`.
 An `unhealthy` or exited container fails at once. A container still reported
 as `starting` when `readiness_timeout` expires is accepted, since a long
-healthcheck interval can outlast any startup budget.
-Steady-state liveness uses only `live_url`: three consecutive failures stop
-the service, and `auto_restart` then brings it back. Without it, process exit is the liveness signal, so a dev server
-that closes its port while it rebuilds after a compile error is never killed.
+healthcheck interval can outlast any startup budget. The configured endpoint
+or all declared ports must still pass within that same budget.
+After startup, three consecutive `live_url` failures stop a command service
+or mark a Compose service unavailable. With `auto_restart`, Stack retries
+with exponential backoff. Process exits and container failures are tracked
+independently. Stack leaves a dev server running if it temporarily closes a port during a rebuild and has no liveness URL.
 The dashboard renders immediately with `starting` rows while this work proceeds;
-compose services in the same project are started as one group. Shutdown follows
+Compose services in the same project with shared prerequisites start as one group. Shutdown follows
 the dependency graph in reverse and stops independent consumers concurrently.
 Steady-state health checks run concurrently so a slow service cannot serialize
 the rest of the supervisor's checks.
@@ -155,11 +157,11 @@ and `stopped` states as their process groups receive SIGTERM (and, after the
 10s grace period, SIGKILL). Every stop gets the full grace period, including
 services still starting when you quit, and their shutdown output stays in the
 log. SIGINT, SIGTERM, and SIGHUP (closing the terminal) all start this same
-shutdown. Compose services are labeled `kept`. The TUI
+shutdown. Running Compose services are labeled `kept`. The TUI
 exits only after shutdown finishes and the completed state has rendered; a
 second quit request hides progress and falls back to the same idempotent cleanup.
 
-Current service logs remain capped by `MAX_LOG_BYTES`. On the next stack start,
+Current service logs remain capped by `MAX_LOG_BYTES`. The dashboard reads up to the last 200 lines or 256 KiB, whichever is smaller. On the next stack start,
 each non-empty log is rotated to `<service>.log.previous`, preserving one prior
 session for crash diagnosis. Supervisor start, exit, and stale-recovery events
 are written into the corresponding service log.
@@ -215,6 +217,7 @@ Compose-published ports remain under the Compose file's control. Stack does not 
 - Click a complete HTTP(S) URL in the logs to open it in your browser.
 - `o` — open the first complete HTTP(S) URL visible in the selected logs
 - `m` — switch between mouse navigation and terminal text selection
+- `i` — show or hide the running version
 - `j` / `k` — move selection
 - `g` / `G` — jump to first / last
 - `r` — restart selected service

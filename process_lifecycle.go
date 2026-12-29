@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"sync"
@@ -22,7 +23,9 @@ type serviceProcess struct {
 	// exited closes once the exit watcher has closed the log, recorded the
 	// exit event, and released the registry record. startServiceContext always
 	// sets it; only hand-built test handles leave it nil.
-	exited chan struct{}
+	died       chan struct{} // Wrapper exited, possibly before inherited pipes drain.
+	exited     chan struct{}
+	cleanupErr error // Published by closing exited.
 }
 
 func (state *serviceState) retireStoppedProcess() {
@@ -51,7 +54,9 @@ func (p *serviceProcess) stop() error {
 	if p.exited != nil {
 		select {
 		case <-p.exited:
+			return p.cleanupErr
 		case <-time.After(exitBookkeepingTimeout):
+			return fmt.Errorf("timed out waiting for exit cleanup of pid %d", p.pid)
 		}
 	}
 	return nil
@@ -90,17 +95,13 @@ func configureHelperProcess(cmd *exec.Cmd) {
 
 type operationTracker struct {
 	mu      sync.Mutex
-	drainMu sync.Mutex
-	cond    *sync.Cond
-	running int
+	running sync.WaitGroup
 	closed  bool
-	pending map[*serviceProcess]*serviceState
+	pending map[*serviceProcess]serviceConfig
 }
 
 func newOperationTracker() *operationTracker {
-	tracker := &operationTracker{pending: make(map[*serviceProcess]*serviceState)}
-	tracker.cond = sync.NewCond(&tracker.mu)
-	return tracker
+	return &operationTracker{pending: make(map[*serviceProcess]serviceConfig)}
 }
 
 func (t *operationTracker) command(run func() tea.Msg) tea.Cmd {
@@ -110,14 +111,9 @@ func (t *operationTracker) command(run func() tea.Msg) tea.Cmd {
 			t.mu.Unlock()
 			return nil
 		}
-		t.running++
+		t.running.Add(1)
 		t.mu.Unlock()
-		defer func() {
-			t.mu.Lock()
-			t.running--
-			t.cond.Broadcast()
-			t.mu.Unlock()
-		}()
+		defer t.running.Done()
 		return run()
 	}
 }
@@ -127,8 +123,7 @@ func (t *operationTracker) track(state *serviceState) {
 		return
 	}
 	t.mu.Lock()
-	snapshot := *state
-	t.pending[state.process] = &snapshot
+	t.pending[state.process] = state.config
 	t.mu.Unlock()
 }
 
@@ -141,28 +136,23 @@ func (t *operationTracker) release(process *serviceProcess) {
 	t.mu.Unlock()
 }
 
-func (t *operationTracker) waitAndStopPending() error {
-	// A second quit must join cleanup already running outside the UI.
-	t.drainMu.Lock()
-	defer t.drainMu.Unlock()
+// Freeze admission before waiting. Pending handles stay available to both
+// the visible shutdown and the fallback if the program exits mid-cleanup.
+func (t *operationTracker) drain() {
+	if t == nil {
+		return
+	}
 	t.mu.Lock()
 	t.closed = true
-	for t.running > 0 {
-		t.cond.Wait()
-	}
-	states := make([]*serviceState, 0, len(t.pending))
-	for _, state := range t.pending {
-		states = append(states, state)
-	}
-	t.pending = make(map[*serviceProcess]*serviceState)
 	t.mu.Unlock()
+	t.running.Wait()
+}
 
-	var errs []error
-	for _, state := range states {
-		if err := state.process.stop(); err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", state.config.Name, err))
-			t.track(state) // Retain failed cleanup for the terminal-error fallback.
-		}
+func (t *operationTracker) snapshot() map[*serviceProcess]serviceConfig {
+	if t == nil {
+		return nil
 	}
-	return errors.Join(errs...)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return maps.Clone(t.pending)
 }

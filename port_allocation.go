@@ -44,15 +44,26 @@ func newPortPlan(configs []serviceConfig) *portPlan {
 func (p *portPlan) prepare(ctx context.Context, key string) (serviceConfig, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return serviceConfig{}, err
+	}
+	var err error
 	if !p.initialized {
 		for _, service := range p.order {
-			// An allocation failure affects that service, not independent branches.
-			// The failing service retries below when its own launch begins.
-			_ = p.allocate(ctx, service)
+			// An allocation failure affects only its own branch. Other services
+			// retry their allocations when their own launches begin.
+			if allocationErr := p.allocate(ctx, service); service == key {
+				err = allocationErr
+			}
 		}
-		p.initialized = true
+		p.initialized = ctx.Err() == nil
+	} else {
+		err = p.allocate(ctx, key)
 	}
-	if err := p.allocate(ctx, key); err != nil {
+	if err != nil {
+		return serviceConfig{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return serviceConfig{}, err
 	}
 	return p.resolve(key)
@@ -60,84 +71,71 @@ func (p *portPlan) prepare(ctx context.Context, key string) (serviceConfig, erro
 
 func (p *portPlan) allocate(ctx context.Context, key string) error {
 	cfg := p.originals[key]
-	if cfg.isComposeService() {
+	if cfg.isComposeService() || len(cfg.Ports) == 0 {
 		return nil
 	}
-	cfg.Ports = slices.Clone(p.assigned[key])
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	occupied := map[string]bool{}
-	for _, port := range cfg.Ports {
-		if err := probePort(port); errors.Is(err, syscall.EADDRINUSE) {
-			occupied[port] = true
-		} else if err != nil {
-			return fmt.Errorf("inspect port %s: %w", port, err)
+	// Publish all assignments together. A failed multi-port allocation must
+	// not cause consumers to restart against a partially updated endpoint.
+	assigned := slices.Clone(p.assigned[key])
+	for i, port := range assigned {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-	}
-	if len(occupied) > 0 && cfg.registry != nil {
-		if err := ensurePortsAvailable(ctx, cfg); err != nil {
-			var conflict *portContentionError
-			if !errors.As(err, &conflict) {
-				return err
-			}
-			for _, owner := range conflict.owners {
-				occupied[owner.port] = true
-			}
-		} else {
-			occupied = map[string]bool{}
-		}
-	}
-	for i, port := range cfg.Ports {
 		err := probePort(port)
-		if err == nil && !occupied[port] && !p.usedByOther(key, port) {
+		if errors.Is(err, syscall.EADDRINUSE) && cfg.registry != nil {
+			probe := cfg
+			probe.Ports = []string{port}
+			var conflict *portContentionError
+			if reclaimErr := ensurePortsAvailable(ctx, probe); reclaimErr == nil {
+				err = probePort(port)
+			} else if !errors.As(reclaimErr, &conflict) {
+				return reclaimErr
+			}
+		}
+		if err == nil && !p.usedByOther(key, port) {
 			continue
 		}
 		if err != nil && !errors.Is(err, syscall.EADDRINUSE) {
 			return fmt.Errorf("inspect port %s: %w", port, err)
 		}
-		original := p.originals[key].Ports[i]
-		if len(cfg.Ports) > 1 && !hasPortBinding(p.originals[key], original) {
-			return fmt.Errorf("%s: port %s is occupied; bind it in command or env with {{port:%s}}", key, original, original)
+		_, overridesPort := cfg.Env["PORT"]
+		original := cfg.Ports[i]
+		if (len(cfg.Ports) > 1 || overridesPort) && !hasPortBinding(cfg, original) {
+			return fmt.Errorf("%s: port %s is occupied; bind it in command or env with {{port:%s}}", key, port, original)
 		}
-		number, _ := strconv.Atoi(port)
-		found := false
-		for n := 0; n < 65535; n++ {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			number++
-			if number > 65535 {
-				number = 1024
-			}
-			candidate := strconv.Itoa(number)
-			if p.declared[candidate] || p.used(candidate) {
-				continue
-			}
-			if err := probePort(candidate); err != nil {
-				if errors.Is(err, syscall.EADDRINUSE) {
-					continue
-				}
-				return fmt.Errorf("inspect port %s: %w", candidate, err)
-			}
-			p.assigned[key][i] = candidate
-			found = true
-			break
+		replacement, err := p.nextFreePort(ctx, key, port, assigned)
+		if err != nil {
+			return err
 		}
-		if !found {
-			return fmt.Errorf("%s: no free TCP port for %s", key, original)
-		}
+		assigned[i] = replacement
 	}
+	p.assigned[key] = assigned
 	return nil
 }
 
-func (p *portPlan) used(port string) bool {
-	for _, ports := range p.assigned {
-		if slices.Contains(ports, port) {
-			return true
+func (p *portPlan) nextFreePort(ctx context.Context, key, port string, assigned []string) (string, error) {
+	number, _ := strconv.Atoi(port)
+	for range 65535 {
+		if err := ctx.Err(); err != nil {
+			return "", err
 		}
+		number++
+		if number > 65535 {
+			number = 1024
+		}
+		candidate := strconv.Itoa(number)
+		if p.declared[candidate] || slices.Contains(assigned, candidate) || p.usedByOther(key, candidate) {
+			continue
+		}
+		if err := probePort(candidate); err != nil {
+			if errors.Is(err, syscall.EADDRINUSE) {
+				continue
+			}
+			return "", fmt.Errorf("inspect port %s: %w", candidate, err)
+		}
+		return candidate, nil
 	}
-	return false
+	return "", fmt.Errorf("%s: no free TCP port for %s", key, port)
 }
 
 func (p *portPlan) usedByOther(key, port string) bool {
@@ -256,15 +254,22 @@ func (p *portPlan) resolve(key string) (serviceConfig, error) {
 		cfg.Env[name] = expanded
 	}
 	for _, field := range []*string{&cfg.ReadyURL, &cfg.LiveURL} {
-		explicit := portReference.MatchString(*field)
+		if *field == "" {
+			continue
+		}
 		value, err := p.expand(key, *field)
 		if err != nil {
 			return cfg, err
 		}
-		// Existing health URLs follow local port reassignment without config edits.
-		parsed, err := url.Parse(value)
-		if err == nil && !explicit && (parsed.Hostname() == "localhost" || net.ParseIP(parsed.Hostname()).IsLoopback()) {
-			if i := slices.Index(p.originals[key].Ports, parsed.Port()); i >= 0 {
+		// A literal loopback port follows reassignment even if the path or
+		// query contains other references. A templated port is authoritative.
+		original, err := url.Parse(*field)
+		if err == nil && (strings.EqualFold(original.Hostname(), "localhost") || net.ParseIP(original.Hostname()).IsLoopback()) {
+			if i := slices.Index(p.originals[key].Ports, original.Port()); i >= 0 && cfg.Ports[i] != original.Port() {
+				parsed, err := url.Parse(value)
+				if err != nil {
+					return cfg, err
+				}
 				parsed.Host = net.JoinHostPort(parsed.Hostname(), cfg.Ports[i])
 				value = parsed.String()
 			}
@@ -285,12 +290,7 @@ func (p *portPlan) changed(cfg serviceConfig) bool {
 
 func serviceEnvironment(cfg serviceConfig) []string {
 	env := os.Environ()
-	names := make([]string, 0, len(cfg.Env))
-	for name := range cfg.Env {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	for _, name := range names {
+	for _, name := range slices.Sorted(maps.Keys(cfg.Env)) {
 		env = append(env, name+"="+cfg.Env[name])
 	}
 	return env

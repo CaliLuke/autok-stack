@@ -38,6 +38,7 @@ type serviceState struct {
 	starting       bool
 	inactive       bool
 	startPending   bool
+	startFailed    bool // A status poll cannot substitute for a failed startup gate.
 	restarting     bool
 	generation     uint64
 	exitErr        error
@@ -46,7 +47,6 @@ type serviceState struct {
 	lastLogTail    string
 	restartAttempt int
 	nextRestartAt  time.Time
-	composeDown    bool
 	liveFailures   int
 	stopping       bool
 	shutdownDone   bool

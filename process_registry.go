@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,16 +21,25 @@ import (
 )
 
 const serviceWrapperArg = "__autok_stack_service_wrapper"
+const ownerTokenBytes = 24
 
 type processRecord struct {
 	Key       string    `json:"key"`
 	PID       int       `json:"pid"`
 	PGID      int       `json:"pgid"`
 	Token     string    `json:"token"`
-	Command   []string  `json:"command"`
-	WorkDir   string    `json:"work_dir"`
 	LogFile   string    `json:"log_file"`
 	StartedAt time.Time `json:"started_at"`
+}
+
+// The wrapper is always the group leader. In particular, never let an
+// invalid group ID turn a group signal into kill(-1, sig) or overflow pid_t.
+func (r processRecord) valid() bool {
+	if r.Key == "" || r.PID <= 1 || r.PID > math.MaxInt32 || r.PGID != r.PID || len(r.Token) != ownerTokenBytes*2 {
+		return false
+	}
+	_, err := hex.DecodeString(r.Token)
+	return err == nil
 }
 
 type processRegistry struct {
@@ -39,21 +50,34 @@ type processRegistry struct {
 
 func openProcessRegistry(path string) (*processRegistry, error) {
 	registry := &processRegistry{path: path, records: make(map[string]processRecord)}
-	raw, err := os.ReadFile(path)
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return registry, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if len(strings.TrimSpace(string(raw))) == 0 {
-		return registry, nil
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
 	}
-	if err := json.Unmarshal(raw, &registry.records); err != nil {
+	if !unsharedFile(info) {
+		return nil, fmt.Errorf("registry %s must be a regular unshared file", path)
+	}
+	raw, err := io.ReadAll(file)
+	if err != nil {
+		return nil, err
+	}
+	err = json.Unmarshal(raw, &registry.records)
+	if err == nil && registry.records == nil {
+		err = errors.New("expected a JSON object, got null")
+	}
+	if err != nil {
 		return nil, fmt.Errorf("parse %s: %w (remove the file only after confirming no stack-owned processes remain)", path, err)
 	}
 	for key, record := range registry.records {
-		if key == "" || record.Key != key || record.PID <= 0 || record.PGID <= 0 || record.Token == "" {
+		if record.Key != key || !record.valid() {
 			return nil, fmt.Errorf("invalid process ownership record for %q in %s", key, path)
 		}
 	}
@@ -61,7 +85,7 @@ func openProcessRegistry(path string) (*processRegistry, error) {
 }
 
 func newProcessOwnerToken() (string, error) {
-	raw := make([]byte, 24)
+	raw := make([]byte, ownerTokenBytes)
 	if _, err := rand.Read(raw); err != nil {
 		return "", err
 	}
@@ -72,8 +96,8 @@ func (r *processRegistry) register(record processRecord) error {
 	if r == nil {
 		return nil
 	}
-	if record.Key == "" || record.PID <= 0 || record.PGID <= 0 || record.Token == "" {
-		return errors.New("incomplete process ownership record")
+	if !record.valid() {
+		return errors.New("invalid process ownership record")
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -128,7 +152,7 @@ func (r *processRegistry) writeLocked() error {
 		return err
 	}
 	temporaryPath := temporary.Name()
-	defer os.Remove(temporaryPath)
+	defer func() { _ = os.Remove(temporaryPath) }()
 	if err := temporary.Chmod(0o600); err != nil {
 		_ = temporary.Close()
 		return err
@@ -153,7 +177,7 @@ func (r *processRegistry) writeLocked() error {
 	if err != nil {
 		return err
 	}
-	defer directory.Close()
+	defer func() { _ = directory.Close() }()
 	return directory.Sync()
 }
 
@@ -166,23 +190,15 @@ func (r *processRegistry) reapStale() ([]string, error) {
 		if err != nil {
 			return warnings, fmt.Errorf("inspect stale %s process group %d: %w", record.Key, record.PGID, err)
 		}
-		if !alive {
-			if err := r.removeIfMatch(record.Key, record.PID, record.Token); err != nil {
-				return warnings, err
+		switch {
+		case owned:
+			if err := stopProcessGroup(record.PGID); err != nil {
+				return warnings, fmt.Errorf("stop stale %s process group %d: %w", record.Key, record.PGID, err)
 			}
-			continue
-		}
-		if !owned {
+			_ = appendSupervisorEvent(record.LogFile, "recovered stale process group pgid=%d started_at=%s after an unclean supervisor exit", record.PGID, record.StartedAt.Format(time.RFC3339Nano))
+		case alive:
 			warnings = append(warnings, fmt.Sprintf("ignored reused process group %d from stale %s record because its ownership token did not match", record.PGID, record.Key))
-			if err := r.removeIfMatch(record.Key, record.PID, record.Token); err != nil {
-				return warnings, err
-			}
-			continue
 		}
-		if err := stopProcessGroup(record.PGID); err != nil {
-			return warnings, fmt.Errorf("stop stale %s process group %d: %w", record.Key, record.PGID, err)
-		}
-		_ = appendSupervisorEvent(record.LogFile, "recovered stale process group pgid=%d started_at=%s after an unclean supervisor exit", record.PGID, record.StartedAt.Format(time.RFC3339Nano))
 		if err := r.removeIfMatch(record.Key, record.PID, record.Token); err != nil {
 			return warnings, err
 		}
@@ -200,91 +216,64 @@ func (r *processRegistry) reclaimOwnedPID(key string, pid int) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	for _, record := range r.snapshot() {
-		// Only this service's own earlier generation may be reclaimed. A live
-		// sibling that holds the port is contention, never a stop target.
-		if record.PGID != pgid || record.Key != key {
-			continue
-		}
-		alive, owned, err := inspectProcessGroup(record)
-		if err != nil {
-			return false, err
-		}
-		if !alive {
-			return true, r.removeIfMatch(record.Key, record.PID, record.Token)
-		}
-		if !owned {
-			return false, nil
-		}
+	// A sibling holding the port is contention, never a stop target.
+	r.mu.Lock()
+	record, ok := r.records[key]
+	r.mu.Unlock()
+	if !ok || record.PGID != pgid {
+		return false, nil
+	}
+	alive, owned, err := inspectProcessGroup(record)
+	if err != nil || (alive && !owned) {
+		return false, err
+	}
+	if owned {
 		if err := stopProcessGroup(record.PGID); err != nil {
 			return false, err
 		}
-		if err := r.removeIfMatch(record.Key, record.PID, record.Token); err != nil {
-			return false, err
-		}
-		return true, nil
 	}
-	return false, nil
+	return true, r.removeIfMatch(key, record.PID, record.Token)
 }
 
+// Read the leader's group and command in one snapshot. A token in a child
+// process or a prefix of a longer argument cannot establish ownership.
 func inspectProcessGroup(record processRecord) (alive bool, owned bool, err error) {
-	members, err := processGroupMembers(record.PGID)
+	output, err := exec.Command("ps", "-ww", "-p", strconv.Itoa(record.PID), "-o", "pgid=,command=").Output()
 	if err != nil {
-		return false, false, err
-	}
-	if len(members) == 0 {
-		return false, false, nil
-	}
-	needle := serviceWrapperArg + " " + record.Token
-	for _, pid := range members {
-		command, err := exec.Command("ps", "ww", "-p", strconv.Itoa(pid), "-o", "command=").Output()
-		if err != nil {
-			var exitErr *exec.ExitError
-			if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-				continue
-			}
-			return true, false, err
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			return false, false, err
 		}
-		if strings.Contains(string(command), needle) {
-			return true, true, nil
+	}
+	fields := strings.Fields(string(output))
+	if len(fields) == 0 || fields[0] != strconv.Itoa(record.PGID) {
+		// The group may have outlived its original leader.
+		err := syscall.Kill(-record.PGID, 0)
+		return !errors.Is(err, syscall.ESRCH), false, nil
+	}
+	for i := 2; i+1 < len(fields); i++ {
+		if fields[i] == serviceWrapperArg {
+			return true, fields[i+1] == record.Token, nil
 		}
 	}
 	return true, false, nil
 }
 
-func processGroupMembers(pgid int) ([]int, error) {
-	output, err := exec.Command("ps", "-axo", "pid=,pgid=").Output()
-	if err != nil {
-		return nil, err
-	}
-	var members []int
-	for _, line := range strings.Split(string(output), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) != 2 {
-			continue
-		}
-		pid, pidErr := strconv.Atoi(fields[0])
-		group, groupErr := strconv.Atoi(fields[1])
-		if pidErr == nil && groupErr == nil && group == pgid {
-			members = append(members, pid)
-		}
-	}
-	return members, nil
-}
-
 type portOwner struct {
-	port    string
-	pid     int
-	command string
+	port string
+	pid  int
 }
 
 type portContentionError struct {
-	details string
-	owners  []portOwner
+	owners []portOwner
 }
 
 func (e *portContentionError) Error() string {
-	return "refusing to terminate unrelated port owner; " + e.details
+	details := make([]string, 0, len(e.owners))
+	for _, owner := range e.owners {
+		details = append(details, fmt.Sprintf("port %s: pid %d", owner.port, owner.pid))
+	}
+	return "refusing to terminate unrelated port owner; " + strings.Join(details, "; ")
 }
 
 func ensurePortsAvailable(ctx context.Context, cfg serviceConfig) error {
@@ -326,17 +315,18 @@ func ensurePortsAvailable(ctx context.Context, cfg serviceConfig) error {
 		}
 	}
 
-	details := make([]string, 0, len(owners))
-	for _, owner := range owners {
-		details = append(details, fmt.Sprintf("port %s: pid %d (%s)", owner.port, owner.pid, owner.command))
-	}
-	return &portContentionError{details: strings.Join(details, "; "), owners: owners}
+	return &portContentionError{owners: owners}
 }
 
 func listeningPortOwners(ctx context.Context, ports []string) ([]portOwner, error) {
-	owners := make(map[string]portOwner)
+	owners := make(map[portOwner]struct{})
 	for _, port := range ports {
-		output, err := exec.CommandContext(ctx, "lsof", "-nP", "-tiTCP:"+port, "-sTCP:LISTEN").Output()
+		cmd := exec.CommandContext(ctx, "lsof", "-nP", "-tiTCP:"+port, "-sTCP:LISTEN")
+		configureHelperProcess(cmd)
+		output, err := cmd.Output()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err != nil {
 			var exitErr *exec.ExitError
 			if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
@@ -349,12 +339,11 @@ func listeningPortOwners(ctx context.Context, ports []string) ([]portOwner, erro
 			if err != nil || pid <= 0 {
 				continue
 			}
-			key := port + ":" + strconv.Itoa(pid)
-			owners[key] = portOwner{port: port, pid: pid, command: processCommand(pid)}
+			owners[portOwner{port: port, pid: pid}] = struct{}{}
 		}
 	}
 	result := make([]portOwner, 0, len(owners))
-	for _, owner := range owners {
+	for owner := range owners {
 		result = append(result, owner)
 	}
 	sort.Slice(result, func(i, j int) bool {
@@ -364,32 +353,4 @@ func listeningPortOwners(ctx context.Context, ports []string) ([]portOwner, erro
 		return result[i].port < result[j].port
 	})
 	return result, nil
-}
-
-func processCommand(pid int) string {
-	output, err := exec.Command("ps", "ww", "-p", strconv.Itoa(pid), "-o", "command=").Output()
-	if err != nil || strings.TrimSpace(string(output)) == "" {
-		return "unknown command"
-	}
-	return strings.TrimSpace(string(output))
-}
-
-func appendSupervisorEvent(path, format string, args ...any) error {
-	if path == "" {
-		return nil
-	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	_, err = fmt.Fprintf(file, "[stack] at=%s "+format+"\n", append([]any{time.Now().Format(time.RFC3339Nano)}, args...)...)
-	return err
-}
-
-func errorText(err error) string {
-	if err == nil {
-		return ""
-	}
-	return err.Error()
 }

@@ -6,6 +6,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -62,18 +64,20 @@ type loadedConfig struct {
 // findConfigFile walks up from start until it finds a stack.toml or hits the
 // filesystem root. Returns the absolute path of the file.
 func findConfigFile(start string) (string, error) {
-	if path, err := findConfigFileUpward(start); err == nil {
-		return path, nil
+	if path, err := findConfigFileUpward(start); path != "" || err != nil {
+		return path, err
 	}
 	if fallback := os.Getenv(defaultDirEnv); fallback != "" {
-		if path, err := findConfigFileUpward(fallback); err == nil {
-			return path, nil
+		if path, err := findConfigFileUpward(fallback); path != "" || err != nil {
+			return path, err
 		}
 		return "", fmt.Errorf("no %s found in %s or any parent directory, and %s=%s did not contain one", configFileName, start, defaultDirEnv, fallback)
 	}
 	return "", fmt.Errorf("no %s found in %s or any parent directory", configFileName, start)
 }
 
+// An empty result means no config exists. Do not launch a different project
+// from a parent or STACK_DEFAULT_DIR when the local config is inaccessible.
 func findConfigFileUpward(start string) (string, error) {
 	dir, err := filepath.Abs(start)
 	if err != nil {
@@ -81,12 +85,25 @@ func findConfigFileUpward(start string) (string, error) {
 	}
 	for {
 		candidate := filepath.Join(dir, configFileName)
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+		info, err := os.Lstat(candidate)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				info, err = os.Stat(candidate)
+				if err != nil {
+					return "", err
+				}
+			}
+			if !info.Mode().IsRegular() {
+				return "", fmt.Errorf("%s is not a regular file", candidate)
+			}
 			return candidate, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return "", fmt.Errorf("no %s found in %s or any parent directory", configFileName, start)
+			return "", nil
 		}
 		dir = parent
 	}
@@ -100,8 +117,12 @@ func loadConfig(start string) (*loadedConfig, error) {
 	rootDir := filepath.Dir(path)
 
 	var raw fileConfig
-	if _, err := toml.DecodeFile(path, &raw); err != nil {
+	metadata, err := toml.DecodeFile(path, &raw)
+	if err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	if unknown := metadata.Undecoded(); len(unknown) > 0 {
+		return nil, fmt.Errorf("%s: unknown setting %s", path, unknown[0])
 	}
 
 	if len(raw.Services) == 0 {
@@ -126,17 +147,14 @@ func loadConfig(start string) (*loadedConfig, error) {
 	composeCommand := raw.Stack.ComposeCommand
 	if len(composeCommand) == 0 {
 		composeCommand = []string{"podman", "compose"}
+	} else if strings.TrimSpace(composeCommand[0]) == "" {
+		return nil, errors.New("compose_command requires an executable")
+	} else if looksLikeRelativePath(composeCommand[0]) {
+		composeCommand[0] = resolvePath(rootDir, composeCommand[0])
 	}
 
 	services := make([]serviceConfig, 0, len(raw.Services))
 	seenKeys := make(map[string]struct{}, len(raw.Services))
-	// Each service owns its log: two capped writers on one file would trim and
-	// rotate each other's output. Compare case-insensitively (macOS default
-	// filesystems) and include each log's rotation target and stack's own files.
-	logOwners := map[string]string{
-		strings.ToLower(filepath.Join(logDir, "processes.json")):                  "the process registry",
-		strings.ToLower(filepath.Join(rootDir, ".tmp", "dev-stack", "stack.pid")): "the stack lock",
-	}
 	for i, s := range raw.Services {
 		cfg, err := buildServiceConfig(rootDir, logDir, s)
 		if err != nil {
@@ -146,14 +164,10 @@ func loadConfig(start string) (*loadedConfig, error) {
 			return nil, fmt.Errorf("service[%d]: duplicate key %q", i, cfg.Key)
 		}
 		seenKeys[cfg.Key] = struct{}{}
-		for _, path := range []string{cfg.LogFile, cfg.LogFile + ".previous"} {
-			if owner, shared := logOwners[strings.ToLower(path)]; shared {
-				return nil, fmt.Errorf("service[%d]: %s log_file %s collides with %s", i, cfg.Key, cfg.LogFile, owner)
-			}
-		}
-		logOwners[strings.ToLower(cfg.LogFile)] = cfg.Key
-		logOwners[strings.ToLower(cfg.LogFile+".previous")] = cfg.Key + " (rotated log)"
 		services = append(services, cfg)
+	}
+	if err := validateLogPaths(rootDir, logDir, services); err != nil {
+		return nil, err
 	}
 	if err := validateServiceDependencies(services); err != nil {
 		return nil, fmt.Errorf("invalid service dependencies: %w", err)
@@ -174,7 +188,7 @@ func loadConfig(start string) (*loadedConfig, error) {
 }
 
 func buildServiceConfig(rootDir, logDir string, s serviceBlock) (serviceConfig, error) {
-	if s.Key == "" {
+	if strings.TrimSpace(s.Key) == "" {
 		return serviceConfig{}, errors.New("missing key")
 	}
 	if s.Name == "" {
@@ -182,10 +196,18 @@ func buildServiceConfig(rootDir, logDir string, s serviceBlock) (serviceConfig, 
 	}
 
 	isCompose := len(s.ComposeServices) > 0
+	if len(s.Command) > 0 && (isCompose || s.ComposeFile != "") {
+		return serviceConfig{}, fmt.Errorf("%s: command cannot be combined with compose_file or compose_services", s.Key)
+	}
 	if isCompose && s.ComposeFile == "" {
 		return serviceConfig{}, fmt.Errorf("%s: compose_services requires compose_file", s.Key)
 	}
-	if !isCompose && len(s.Command) == 0 {
+	for _, service := range s.ComposeServices {
+		if strings.TrimSpace(service) == "" || strings.HasPrefix(service, "-") {
+			return serviceConfig{}, fmt.Errorf("%s: invalid compose service %q", s.Key, service)
+		}
+	}
+	if !isCompose && (len(s.Command) == 0 || strings.TrimSpace(s.Command[0]) == "") {
 		return serviceConfig{}, fmt.Errorf("%s: command is required (or set compose_services)", s.Key)
 	}
 
@@ -200,19 +222,14 @@ func buildServiceConfig(rootDir, logDir string, s serviceBlock) (serviceConfig, 
 	}
 	if !filepath.IsAbs(logFile) {
 		logFile = filepath.Join(logDir, logFile)
+	} else {
+		logFile = filepath.Clean(logFile)
 	}
 
-	command := make([]string, len(s.Command))
-	for i, part := range s.Command {
-		// Resolve only path-like first tokens; bare commands stay on PATH.
-		// Resolve against the service's work_dir, not the stack root — the user's
-		// `command = ["./dev.sh"]` is implicitly relative to where the service runs.
-		// Bare commands like "bun" stay bare for PATH lookup.
-		if i == 0 && looksLikeRelativePath(part) {
-			command[i] = resolvePath(workDir, part)
-		} else {
-			command[i] = part
-		}
+	command := slices.Clone(s.Command)
+	// Bare executable names stay on PATH. Service scripts run from work_dir.
+	if len(command) > 0 && looksLikeRelativePath(command[0]) {
+		command[0] = resolvePath(workDir, command[0])
 	}
 
 	composeFile := s.ComposeFile
@@ -290,15 +307,7 @@ func validateServiceDependencies(services []serviceConfig) error {
 	visit = func(key string) error {
 		switch marks[key] {
 		case visiting:
-			start := 0
-			for i, candidate := range path {
-				if candidate == key {
-					start = i
-					break
-				}
-			}
-			cycle := append(append([]string(nil), path[start:]...), key)
-			return fmt.Errorf("dependency cycle: %s", strings.Join(cycle, " -> "))
+			return fmt.Errorf("dependency cycle: %s -> %s", strings.Join(path[slices.Index(path, key):], " -> "), key)
 		case visited:
 			return nil
 		}
@@ -328,8 +337,13 @@ func validateHealthURL(field, rawURL string) error {
 		return nil
 	}
 	parsed, err := url.Parse(rawURL)
-	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+	if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return fmt.Errorf("%s must be an absolute HTTP(S) URL", field)
+	}
+	if port := parsed.Port(); port != "" || strings.HasSuffix(parsed.Host, ":") {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return fmt.Errorf("%s has invalid TCP port %q", field, port)
+		}
 	}
 	return nil
 }
@@ -348,4 +362,62 @@ func resolvePath(rootDir, p string) string {
 
 func looksLikeRelativePath(s string) bool {
 	return filepath.IsAbs(s) || s == "~" || strings.HasPrefix(s, "~/") || strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../")
+}
+
+// Compare paths through directory aliases before opening or rotating any log.
+func logPathKey(path string) string {
+	// The lock and log directories may not exist on the first launch.
+	dir, tail := filepath.Dir(path), filepath.Base(path)
+	for {
+		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+			return strings.ToLower(filepath.Join(resolved, tail))
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return strings.ToLower(filepath.Clean(path))
+		}
+		tail = filepath.Join(filepath.Base(dir), tail)
+		dir = parent
+	}
+}
+
+func validateLogPaths(rootDir, logDir string, services []serviceConfig) error {
+	path := filepath.Join(rootDir, configFileName)
+	// Each service owns its log: two capped writers on one file would trim and
+	// rotate each other's output. Compare case-insensitively (macOS default
+	// filesystems) and include each log's rotation target and stack's own files.
+	logOwners := map[string]string{
+		logPathKey(path): configFileName,
+		logPathKey(filepath.Join(logDir, "processes.json")):                  "the process registry",
+		logPathKey(filepath.Join(rootDir, ".tmp", "dev-stack", "stack.pid")): "the stack lock",
+	}
+	if target, err := filepath.EvalSymlinks(path); err == nil {
+		resolved := logPathKey(target)
+		if owner := logOwners[resolved]; owner != "" && owner != configFileName {
+			return fmt.Errorf("%s collides with %s", configFileName, owner)
+		}
+		logOwners[resolved] = configFileName
+	}
+
+	for i, cfg := range services {
+		for _, path := range []string{cfg.LogFile, cfg.LogFile + ".previous"} {
+			if owner, shared := logOwners[logPathKey(path)]; shared {
+				return fmt.Errorf("service[%d]: %s log_file %s collides with %s", i, cfg.Key, cfg.LogFile, owner)
+			}
+		}
+		logOwners[logPathKey(cfg.LogFile)] = cfg.Key
+		logOwners[logPathKey(cfg.LogFile+".previous")] = cfg.Key + " (rotated log)"
+	}
+	return nil
+}
+
+// A dangling directory alias can become valid as Stack creates its first
+// session directories. Recheck the paths before opening the lock or registry.
+func (cfg *loadedConfig) prepareDirectories() error {
+	for _, dir := range []string{cfg.logDir, filepath.Join(cfg.rootDir, ".tmp", "dev-stack")} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return err
+		}
+	}
+	return validateLogPaths(cfg.rootDir, cfg.logDir, cfg.services)
 }

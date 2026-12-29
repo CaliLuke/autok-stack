@@ -44,7 +44,11 @@ func TestLifecycleShutdownRetainsPendingReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer next.process.stop()
+	defer func() {
+		if err := next.process.stop(); err != nil {
+			t.Error(err)
+		}
+	}()
 	m.operations.track(next)
 	m.Update(restartResultMsg{key: "a", generation: 2, next: next, oldStopped: true})
 	if err := m.operations.waitAndStopPending(); err != nil {
@@ -75,7 +79,11 @@ func TestLifecycleFallbackStopsUndeliveredBootResult(t *testing.T) {
 	services, order, results, done := beginBootServices(ctx, tracker, []serviceConfig{cfg}, make(chan processExitMsg, 4), 1024)
 	<-done
 	result := <-results
-	defer result.state.process.stop()
+	defer func() {
+		if err := result.state.process.stop(); err != nil {
+			t.Error(err)
+		}
+	}()
 	cancel()
 	if err := tracker.waitAndStopPending(); err != nil {
 		t.Fatal(err)
@@ -100,7 +108,11 @@ func TestLifecycleExitDoesNotWaitForDescendantLogEOF(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer state.process.stop()
+	defer func() {
+		if err := state.process.stop(); err != nil {
+			t.Error(err)
+		}
+	}()
 	select {
 	case <-exits:
 		if len(registry.snapshot()) != 0 {
@@ -146,7 +158,7 @@ func TestLifecycleConcurrentShutdownJoinsPendingCleanup(t *testing.T) {
 	deadline := time.Now().Add(time.Second)
 	for {
 		tracker.mu.Lock()
-		claimed := len(tracker.pending) == 0
+		claimed := tracker.closed
 		tracker.mu.Unlock()
 		if claimed {
 			break
@@ -161,10 +173,10 @@ func TestLifecycleConcurrentShutdownJoinsPendingCleanup(t *testing.T) {
 	second := make(chan error, 1)
 	go func() { second <- tracker.waitAndStopPending() }()
 	select {
-	case <-second:
+	case err := <-second:
 		process.stopped.Store(true)
 		process.mu.Unlock()
-		t.Fatal("fallback returned while earlier cleanup was still pending")
+		t.Fatalf("fallback returned while earlier cleanup was still pending: %v", err)
 	case <-time.After(50 * time.Millisecond):
 	}
 	process.stopped.Store(true)
@@ -223,4 +235,39 @@ func TestLifecycleUnhealthyUptimeDoesNotResetBackoff(t *testing.T) {
 	if state.restartAttempt != 4 {
 		t.Fatal("restart in progress reset crash history")
 	}
+}
+
+func TestPendingShutdownIncludesEveryGenerationInDependencyOrder(t *testing.T) {
+	pending := map[*serviceProcess]serviceConfig{
+		{pid: 21}: {Key: "db"},
+		{pid: 22}: {Key: "db"},
+		{pid: 23}: {Key: "api", DependsOn: []string{"db"}},
+		{pid: 24}: {Key: "api", DependsOn: []string{"db"}},
+		{pid: 25}: {Key: "independent"},
+	}
+	visible := map[string]*serviceState{"client": {config: serviceConfig{Key: "client", DependsOn: []string{"api"}}, process: &serviceProcess{pid: 26}}}
+	services, order, handles := shutdownSnapshot(visible, []string{"client"}, pending)
+	layers := shutdownServiceLayers(services, order)
+	if len(layers) != 3 || len(layers[0]) != 2 || layers[1][0] != "api" || layers[2][0] != "db" {
+		t.Fatalf("shutdown layers = %v", layers)
+	}
+	for key, group := range handles {
+		for _, process := range group {
+			if key == "client" {
+				continue
+			}
+			if cfg, ok := pending[process]; !ok || cfg.Key != key {
+				t.Fatalf("misplaced pid %d under %s", process.pid, key)
+			}
+			delete(pending, process)
+		}
+	}
+	if len(pending) != 0 {
+		t.Fatalf("lost handles: %v", pending)
+	}
+}
+
+func (t *operationTracker) waitAndStopPending() error {
+	t.drain()
+	return finishShutdown(beginShutdownServices(nil, nil, t.snapshot()))
 }

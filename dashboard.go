@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 )
@@ -43,6 +42,10 @@ type frame struct {
 	rows map[int]int
 	// rowX0 and rowX1 bound the clickable cells of a service row.
 	rowX0, rowX1 int
+	// Keep each visible log row before horizontal truncation. Link hit tests
+	// can then distinguish a complete URL from a clipped prefix.
+	logX, logY int
+	logLines   []string
 }
 
 func (m model) View() string {
@@ -92,20 +95,27 @@ func (m model) renderDashboard() frame {
 	for _, variant := range []struct{ fullHero, fullFooter bool }{{true, true}, {false, true}, {false, false}} {
 		hero := m.renderHero(width, variant.fullHero)
 		footer := m.renderFooter(width, variant.fullFooter)
-		logHeight := m.height - lipgloss.Height(hero) - len(list) - lipgloss.Height(focus) - lipgloss.Height(footer)
+		heroHeight := lipgloss.Height(hero)
+		logTop := heroHeight + len(list) + lipgloss.Height(focus)
+		logHeight := m.height - logTop - lipgloss.Height(footer)
 		if logHeight < minLogPanelHeight {
 			continue
 		}
-		logs := m.renderLogPanel(selected, width, logHeight)
+		box := m.styles.logBox
+		logLines := selected.displayLogs(logHeight-box.GetVerticalFrameSize(), false)
+		logs := m.renderLogPanel(logLines, width, logHeight)
 		layout := lipgloss.JoinVertical(lipgloss.Left, hero, strings.Join(list, "\n"), focus, logs, footer)
 		left := m.styles.app.GetPaddingLeft()
 		f := frame{
-			lines: strings.Split(m.styles.app.Render(layout), "\n"),
-			rows:  make(map[int]int, len(indices)),
-			rowX0: left,
-			rowX1: left + width,
+			lines:    strings.Split(m.styles.app.Render(layout), "\n"),
+			rows:     make(map[int]int, len(indices)),
+			rowX0:    left,
+			rowX1:    left + width,
+			logX:     left + box.GetBorderLeftSize() + box.GetPaddingLeft(),
+			logY:     logTop + box.GetBorderTopSize() + box.GetPaddingTop(),
+			logLines: logLines,
 		}
-		top := lipgloss.Height(hero) + 1 // the list header
+		top := heroHeight + 1 // the list header
 		for i, index := range indices {
 			f.rows[top+i] = index
 		}
@@ -124,7 +134,7 @@ func (m model) renderInfoScreen() string {
 	inner := width - box.GetHorizontalFrameSize()
 	indent := s.heroFill.Render("  ")
 	content := strings.Join([]string{
-		s.heroTitle.Render(truncateText(m.title+" · INFO", inner)),
+		s.heroTitle.Render(truncateText(singleLine(m.title)+" · INFO", inner)),
 		"",
 		indent + s.heroMuted.Render("version") + indent + s.heroValue.Render(truncateText(version, max(1, inner-11))),
 		"",
@@ -144,7 +154,7 @@ func (m model) renderCompactFallback() frame {
 	if m.shuttingDown {
 		summary = "shutting down"
 	}
-	lines := []string{m.title + "  " + summary, "resize terminal for dashboard mode"}
+	lines := []string{singleLine(m.title) + "  " + summary, "resize terminal for dashboard mode"}
 	var footer []string
 	switch {
 	case m.selectingText:
@@ -152,9 +162,9 @@ func (m model) renderCompactFallback() frame {
 	case m.shuttingDown:
 		footer = []string{m.shutdownPhase}
 	default:
-		footer = []string{"i info · " + m.actionHint() + " · q quit", linkHint}
+		footer = []string{m.actionHint(), linkHint}
 		if m.linkError != "" {
-			footer = append(footer, m.linkError)
+			footer = append(footer, singleLine(m.linkError))
 		}
 	}
 
@@ -168,7 +178,7 @@ func (m model) renderCompactFallback() frame {
 	nameW := 0
 	for _, key := range m.order {
 		if state := m.services[key]; state != nil {
-			nameW = max(nameW, ansi.StringWidth(state.config.Name))
+			nameW = max(nameW, ansi.StringWidth(singleLine(state.config.Name)))
 		}
 	}
 	nameW = min(nameW, 16)
@@ -183,63 +193,55 @@ func (m model) renderCompactFallback() frame {
 		if i == m.selected {
 			cursor = "▌"
 		}
-		row := cursor + " " + padCell(state.config.Name, nameW) + " " + padCell(compactStatus(state, m.spinnerFrame), 10) + " ports=" + strings.Join(state.config.Ports, ",")
+		status, _ := m.serviceStatus(state)
+		row := cursor + " " + padCell(singleLine(state.config.Name), nameW) + " " + padCell(status, statusColumnWidth) + " ports=" + singleLine(strings.Join(state.config.Ports, ","))
 		if state.pid > 0 {
 			row += " pid=" + strconv.Itoa(state.pid)
 		}
 		f.rows[len(lines)] = i
-		lines = append(lines, row)
+		lines = append(lines, truncateText(row, m.width))
 	}
 
 	if logRows := budget - shown; logRows > 0 {
-		logRel := selected.config.LogFile
-		if rel, err := filepath.Rel(m.rootDir, logRel); err == nil {
-			logRel = rel
+		detail := "selected: " + m.logPath(selected)
+		if selected.exitErr != nil && !m.shuttingDown {
+			detail = "error: " + singleLine(selected.exitErr.Error())
 		}
-		lines = append(lines, "selected: "+logRel)
-		var tail []string
-		switch {
-		case selected.inactive:
-			tail = []string{"Optional service. Press s to start."}
-		case strings.TrimSpace(selected.lastLogTail) == "":
-			tail = []string{"no log output yet"}
-		default:
-			tail = sanitizeLogText(selected.lastLogTail)
-		}
-		if keep := logRows - 1; len(tail) > keep {
-			tail = tail[len(tail)-keep:]
-		}
-		lines = append(lines, tail...)
+		lines = append(lines, truncateText(detail, m.width))
+		f.logY = len(lines)
+		f.logLines = selected.displayLogs(logRows-1, true)
+		lines = append(lines, f.logLines...)
 	}
 	f.lines = append(lines, footer...)
 	return f
 }
 
-// compactStatus is the plain-text form of statusChip for the compact view.
-func compactStatus(state *serviceState, spinnerFrame int) string {
+// serviceStatus supplies both the plain compact label and the dashboard chip.
+func (m model) serviceStatus(state *serviceState) (string, lipgloss.Style) {
+	s := m.styles
 	switch {
 	case state.stopping:
-		return spinnerGlyph(spinnerFrame) + " stopping"
+		return spinnerGlyph(m.spinnerFrame) + " stopping", s.chipWarn
 	case state.shutdownErr != nil:
-		return "✕ failed"
+		return "✕ failed", s.chipDanger
 	case state.keptRunning:
-		return "● kept"
+		return "● kept", s.chipUp
 	case state.shutdownDone:
-		return "◯ stopped"
+		return "◯ stopped", s.chipDown
 	case state.inactive:
-		return "◯ inactive"
+		return "◯ inactive", s.chipDown
 	case state.startPending:
-		return spinnerGlyph(spinnerFrame) + " waiting"
+		return spinnerGlyph(m.spinnerFrame) + " waiting", s.chipWarn
 	case state.starting:
-		return spinnerGlyph(spinnerFrame) + " starting"
+		return spinnerGlyph(m.spinnerFrame) + " starting", s.chipWarn
 	case state.restarting:
-		return spinnerGlyph(spinnerFrame) + " restart"
+		return spinnerGlyph(m.spinnerFrame) + " restart", s.chipWarn
 	case state.running:
-		return "● live"
+		return "● live", s.chipUp
 	case state.exitErr != nil:
-		return "✕ exit"
+		return "✕ exit", s.chipDanger
 	}
-	return "◯ down"
+	return "◯ down", s.chipDown
 }
 
 // liveCounts reports running services out of those not deliberately inactive.
@@ -264,9 +266,7 @@ func (m model) renderHero(width int, full bool) string {
 	s := m.styles
 	upCount, activeCount := m.liveCounts()
 
-	// Healthy: solid green pill. Degraded: alternate danger/warn each 500ms
-	// (5 spinner frames) so the eye is drawn to the count without it being
-	// a frenetic flash.
+	// Alternate the degraded badge every five ticks. Idle ticks are slower.
 	badgeText := fmt.Sprintf(" %d/%d live ", upCount, activeCount)
 	if activeCount == 0 {
 		badgeText = " all inactive "
@@ -287,8 +287,10 @@ func (m model) renderHero(width int, full bool) string {
 	var middle string
 	if m.shuttingDown {
 		middle = s.heroValue.Render(truncateText(m.shutdownPhase, 24))
-	} else if sel := m.selectedState(); sel != nil && sel.config.Name != "" {
-		middle = s.heroMuted.Render("focus ") + s.heroValue.Render(sel.config.Name)
+	} else if sel := m.selectedState(); sel != nil {
+		if name := singleLine(sel.config.Name); name != "" {
+			middle = s.heroMuted.Render("focus ") + s.heroValue.Render(name)
+		}
 	}
 
 	metaText := fmt.Sprintf("log cap %s", humanBytes(m.maxLogBytes))
@@ -306,7 +308,7 @@ func (m model) renderHero(width int, full bool) string {
 	}
 	inner := width - style.GetHorizontalFrameSize()
 	gap := s.heroFill.Render("  ")
-	title := s.heroTitle.Render(truncateText(m.title, max(1, inner-lipgloss.Width(badge)-2)))
+	title := s.heroTitle.Render(truncateText(singleLine(m.title), max(1, inner-lipgloss.Width(badge)-2)))
 	content := m.heroLine(inner, title+gap+badge, middle, meta)
 	return style.Width(width - style.GetHorizontalBorderSize()).Render(content)
 }
@@ -343,8 +345,8 @@ func (m model) columnWidths(width int) (nameW, portsW int) {
 		if state == nil {
 			continue
 		}
-		nameW = max(nameW, ansi.StringWidth(state.config.Name))
-		portsW = max(portsW, ansi.StringWidth(strings.Join(state.config.Ports, ",")))
+		nameW = max(nameW, ansi.StringWidth(singleLine(state.config.Name)))
+		portsW = max(portsW, ansi.StringWidth(singleLine(strings.Join(state.config.Ports, ","))))
 	}
 	// One gutter holds the cursor; four separate the five columns.
 	available := width - 5*listGutter - pidColumnWidth - ageColumnWidth - statusColumnWidth
@@ -373,7 +375,7 @@ func (m model) serviceListRows(width int) ([]string, []int) {
 		if state == nil {
 			continue
 		}
-		body := cells(state.config.Name, strings.Join(state.config.Ports, ","), pidLabel(state.pid), m.uptimeText(state))
+		body := cells(singleLine(state.config.Name), singleLine(strings.Join(state.config.Ports, ",")), pidLabel(state.pid), m.uptimeText(state))
 		selected := i == m.selected
 		var row string
 		if selected {
@@ -391,11 +393,7 @@ func (m model) serviceListRows(width int) ([]string, []int) {
 }
 
 // serviceAt returns the service drawn under a terminal cell, excluding other panels.
-func (m model) serviceAt(x, y int) (int, bool) {
-	if x < 0 || x >= m.width || y < 0 || y >= m.height {
-		return 0, false
-	}
-	f := m.frame()
+func (f frame) serviceAt(x, y int) (int, bool) {
 	index, ok := f.rows[y]
 	if !ok || x < f.rowX0 || x >= f.rowX1 {
 		return 0, false
@@ -403,86 +401,11 @@ func (m model) serviceAt(x, y int) (int, bool) {
 	return index, true
 }
 
-const wheelStepInterval = 100 * time.Millisecond
-
-func (m *model) handleMouse(msg tea.MouseMsg, now time.Time) {
-	if m.showingInfo || m.selectingText || m.shuttingDown || len(m.order) == 0 || msg.Action != tea.MouseActionPress {
-		return
-	}
-	switch msg.Button {
-	case tea.MouseButtonLeft:
-		if index, ok := m.serviceAt(msg.X, msg.Y); ok {
-			m.selected = index
-			m.lastWheelAt = time.Time{}
-			m.refreshSelectedLog()
-		}
-	case tea.MouseButtonWheelUp, tea.MouseButtonWheelDown:
-		// Terminals and trackpads can emit a burst for one wheel gesture.
-		// Limit same-direction repeats, but let a reversal take effect immediately.
-		if msg.Button == m.lastWheel && now.Sub(m.lastWheelAt) < wheelStepInterval {
-			return
-		}
-		m.lastWheelAt, m.lastWheel = now, msg.Button
-		delta := 1
-		if msg.Button == tea.MouseButtonWheelUp {
-			delta = -1
-		}
-		m.selected = max(0, min(len(m.order)-1, m.selected+delta))
-		m.refreshSelectedLog()
-	}
-}
-
 // statusChip renders the row status padded to width. On the selected row the
 // chip and its padding carry the row tint so the highlight stays continuous.
 func (m model) statusChip(state *serviceState, width int, selected bool) string {
-	glyph := "◯"
-	label := "down"
-	style := m.styles.chipDown
-	switch {
-	case state.stopping:
-		glyph = spinnerGlyph(m.spinnerFrame)
-		label = "stopping"
-		style = m.styles.chipWarn
-	case state.shutdownErr != nil:
-		glyph = "✕"
-		label = "failed"
-		style = m.styles.chipDanger
-	case state.keptRunning:
-		glyph = "●"
-		label = "kept"
-		style = m.styles.chipUp
-	case state.shutdownDone:
-		glyph = "◯"
-		label = "stopped"
-		style = m.styles.chipDown
-	case state.inactive:
-		label = "inactive"
-	case state.startPending:
-		glyph = spinnerGlyph(m.spinnerFrame)
-		label = "waiting"
-		style = m.styles.chipWarn
-	case state.starting:
-		glyph = spinnerGlyph(m.spinnerFrame)
-		label = "starting"
-		style = m.styles.chipWarn
-	case state.restarting:
-		glyph = spinnerGlyph(m.spinnerFrame)
-		label = "restart"
-		style = m.styles.chipWarn
-	case state.running:
-		glyph = "●"
-		label = "live"
-		style = m.styles.chipUp
-	case state.exitErr != nil:
-		glyph = "✕"
-		label = "exit"
-		style = m.styles.chipDanger
-	case state.composeDown:
-		glyph = "◯"
-		label = "down"
-		style = m.styles.chipDanger
-	}
-	text := truncateText(glyph+" "+label, width)
+	text, style := m.serviceStatus(state)
+	text = truncateText(text, width)
 	pad := strings.Repeat(" ", max(0, width-ansi.StringWidth(text)))
 	if selected {
 		return style.Background(m.styles.listSelected.GetBackground()).Render(text) + m.styles.listSelected.Render(pad)
@@ -502,20 +425,21 @@ func (m model) focusLineContent(state *serviceState, width int) string {
 		return ""
 	}
 	if m.shuttingDown {
+		name := singleLine(state.config.Name)
 		var message string
 		switch {
 		case state.inactive:
-			message = state.config.Name + " remains inactive."
+			message = name + " remains inactive."
 		case state.stopping:
-			message = "Stopping " + state.config.Name + " gracefully…"
+			message = "Stopping " + name + " gracefully…"
 		case state.shutdownErr != nil:
-			message = "Failed to stop " + state.config.Name + ": " + singleLine(state.shutdownErr.Error())
+			message = "Failed to stop " + name + ": " + singleLine(state.shutdownErr.Error())
 		case state.keptRunning:
-			message = state.config.Name + " is managed by Compose and will remain running."
+			message = name + " is managed by Compose and will remain running."
 		case state.shutdownDone:
-			message = state.config.Name + " stopped cleanly."
+			message = name + " stopped cleanly."
 		default:
-			message = "Waiting to stop " + state.config.Name + "…"
+			message = "Waiting to stop " + name + "…"
 		}
 		return "  " + message
 	}
@@ -524,7 +448,7 @@ func (m model) focusLineContent(state *serviceState, width int) string {
 		return "  Inactive · press s to start"
 	}
 	if state.startPending {
-		return "  Waiting for dependencies: " + strings.Join(state.config.DependsOn, ", ")
+		return "  Waiting for dependencies: " + singleLine(strings.Join(state.config.DependsOn, ", "))
 	}
 	if state.exitErr != nil {
 		// Two leading spaces, two padding cells, and two spaces around the message.
@@ -532,56 +456,78 @@ func (m model) focusLineContent(state *serviceState, width int) string {
 		return "  " + m.styles.statusDanger.Render(" "+message+" ")
 	}
 
-	logRel := state.config.LogFile
-	if rel, err := filepath.Rel(m.rootDir, logRel); err == nil {
-		logRel = rel
-	}
-	logPart := m.styles.muted.Render("  ·  log") + " " + logRel
+	logPart := m.styles.muted.Render("  ·  log") + " " + m.logPath(state)
 	cmdPart := m.styles.muted.Render("cmd") + " "
 	// Prefer the whole log path; the command absorbs the truncation.
 	cmdMax := max(12, width-2-lipgloss.Width(cmdPart)-lipgloss.Width(logPart))
 	return "  " + cmdPart + truncateText(singleLine(state.config.commandText()), cmdMax) + logPart
 }
 
-// renderLogPanel draws the selected log tail in a bordered box exactly
-// width × height cells. Output is sanitized so terminal control sequences in
-// the log cannot move the cursor or overrun the border.
-func (m model) renderLogPanel(state *serviceState, width, height int) string {
+func (m model) logPath(state *serviceState) string {
+	path := state.config.LogFile
+	if rel, err := filepath.Rel(m.rootDir, path); err == nil {
+		path = rel
+	}
+	return singleLine(path)
+}
+
+func (state *serviceState) displayLogs(height int, compact bool) []string {
+	if height <= 0 {
+		return nil
+	}
+	switch {
+	case state.inactive:
+		if compact {
+			return []string{"Optional service. Press s to start."}
+		}
+		return []string{"Press s to start this service and its dependencies."}
+	case strings.TrimSpace(state.lastLogTail) == "":
+		if compact {
+			return []string{"no log output yet"}
+		}
+		return []string{"No log output yet."}
+	default:
+		return sanitizeLogText(state.lastLogTail, height)
+	}
+}
+
+// renderLogPanel preserves the original sanitized lines for link hit testing.
+func (m model) renderLogPanel(lines []string, width, height int) string {
 	box := m.styles.logBox
 	innerW := width - box.GetHorizontalFrameSize()
 	innerH := height - box.GetVerticalFrameSize()
-	var lines []string
-	switch {
-	case state.inactive:
-		lines = []string{"Optional service. Press s to start it and its dependencies."}
-	case strings.TrimSpace(state.lastLogTail) == "":
-		lines = []string{"No output yet. Waiting for the process to write to its log file."}
-	default:
-		lines = sanitizeLogText(state.lastLogTail)
+	var text strings.Builder
+	for i, line := range lines {
+		if i > 0 {
+			text.WriteByte('\n')
+		}
+		text.WriteString(truncateText(line, innerW))
 	}
-	if len(lines) > innerH {
-		lines = lines[len(lines)-innerH:]
-	}
-	for i := range lines {
-		lines[i] = truncateText(lines[i], innerW)
-	}
-	return box.Width(width - box.GetHorizontalBorderSize()).Height(innerH).Render(strings.Join(lines, "\n"))
+	return box.Width(width - box.GetHorizontalBorderSize()).Height(innerH).Render(text.String())
 }
 
 func (m model) actionHint() string {
-	if state := m.selectedState(); state != nil && !state.running {
-		if state.exitErr != nil {
-			return "s retry start · r restart"
+	state := m.selectedState()
+	hints := []string{"i info"}
+	if state != nil && !state.startPending && !state.starting && !state.restarting {
+		if !state.running {
+			if state.exitErr != nil {
+				hints = append(hints, "s retry start")
+			} else {
+				hints = append(hints, "s start")
+			}
 		}
-		return "s start · r restart"
+		if !state.inactive {
+			hints = append(hints, "r restart")
+		}
 	}
-	return "r restart"
+	return strings.Join(append(hints, "q quit"), " · ")
 }
 
 // renderFooter draws key hints. The full footer wraps onto as many rows as it
 // needs; the reduced one is a single row for short terminals.
 func (m model) renderFooter(width int, full bool) string {
-	keysText := "j/k move · i info · " + m.actionHint() + " · q quit"
+	keysText := "j/k move · " + m.actionHint()
 	if m.shuttingDown {
 		keysText = "shutting down · q again hides progress"
 	}
@@ -590,20 +536,20 @@ func (m model) renderFooter(width int, full bool) string {
 	}
 	if !full {
 		if m.linkError != "" && !m.shuttingDown && !m.selectingText {
-			keysText = m.linkError
+			keysText = singleLine(m.linkError)
 		}
 		return m.styles.muted.Render(truncateText(keysText, width))
 	}
 	if !m.shuttingDown && !m.selectingText {
 		keysText += "\n" + linkHint
 		if m.linkError != "" {
-			keysText += "\n" + truncateText(m.linkError, width)
+			keysText += "\n" + truncateText(singleLine(m.linkError), width)
 		}
 	}
 	// Wrap the hints before measuring so narrow terminals reserve enough rows.
 	keysText = ansi.Wrap(keysText, width, "")
 	keys := m.styles.muted.Render(keysText)
-	rightText := m.logDir
+	rightText := singleLine(m.logDir)
 	if m.shuttingDown {
 		rightText = "please wait"
 	}
@@ -619,7 +565,7 @@ func (m model) uptimeText(state *serviceState) string {
 	if state == nil {
 		return "-"
 	}
-	if state.running {
+	if state.running && !state.startedAt.IsZero() {
 		return formatDuration(time.Since(state.startedAt))
 	}
 	if !state.stoppedAt.IsZero() && !state.startedAt.IsZero() {

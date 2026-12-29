@@ -26,38 +26,28 @@ type visibleLink struct {
 
 type linkOpenedMsg struct{ err error }
 
-// Match complete URLs from the log against the actual terminal cells. Using
-// the final render accounts for borders, Unicode, and sanitized log text.
-// A URL truncated by the log panel must never open a different, partial URL.
-func (m model) visibleLinks() []visibleLink {
-	state := m.selectedState()
-	if state == nil || state.inactive || m.width <= 0 || m.height <= 0 {
-		return nil
-	}
-	targets := make(map[string]string)
-	for _, raw := range logURLPattern.FindAllString(strings.Join(sanitizeLogText(state.lastLogTail), "\n"), -1) {
-		raw = trimURLPunctuation(raw)
-		if target := browserURL(raw); target != "" {
-			targets[raw] = target
-		}
-	}
-	if len(targets) == 0 {
-		return nil
-	}
-	// The frame never exceeds the terminal, so its rows are screen rows.
-	lines := strings.Split(ansi.Strip(m.View()), "\n")
+// Match a complete URL only where that same log row displays it. A clipped
+// prefix can coincide with a shorter URL elsewhere in the log, and command
+// lines and service names can repeat URLs that have already scrolled away.
+func (f frame) visibleLinks() []visibleLink {
 	var links []visibleLink
-	for y, line := range lines {
+	for i, line := range f.logLines {
+		y := f.logY + i
+		if y >= len(f.lines) {
+			break
+		}
+		if !strings.Contains(line, "http") {
+			continue
+		}
+		shown := ansi.TruncateLeft(ansi.Strip(f.lines[y]), f.logX, "")
 		for _, span := range logURLPattern.FindAllStringIndex(line, -1) {
 			raw := trimURLPunctuation(line[span[0]:span[1]])
-			target, ok := targets[raw]
-			if !ok {
-				continue
+			if !strings.HasPrefix(shown, line[:span[0]+len(raw)]) {
+				break
 			}
-			x := ansi.StringWidth(line[:span[0]])
-			endX := x + ansi.StringWidth(raw)
-			if endX <= m.width {
-				links = append(links, visibleLink{url: target, x: x, endX: endX, y: y})
+			if target := browserURL(raw); target != "" {
+				x := f.logX + ansi.StringWidth(line[:span[0]])
+				links = append(links, visibleLink{url: target, x: x, endX: x + ansi.StringWidth(raw), y: y})
 			}
 		}
 	}
@@ -67,8 +57,10 @@ func (m model) visibleLinks() []visibleLink {
 func trimURLPunctuation(raw string) string {
 	raw = strings.TrimRight(raw, ".,;!?")
 	for _, pair := range [][2]string{{"(", ")"}, {"[", "]"}, {"{", "}"}} {
-		for strings.HasSuffix(raw, pair[1]) && strings.Count(raw, pair[1]) > strings.Count(raw, pair[0]) {
+		excess := strings.Count(raw, pair[1]) - strings.Count(raw, pair[0])
+		for excess > 0 && strings.HasSuffix(raw, pair[1]) {
 			raw = strings.TrimSuffix(raw, pair[1])
+			excess--
 		}
 	}
 	return raw

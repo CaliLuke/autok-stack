@@ -381,8 +381,8 @@ func TestShutdownProgressReportsStoppingBeforeStopped(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	waitDone := make(chan error, 1)
-	go func() { waitDone <- cmd.Wait() }()
+	waitDone := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(waitDone) }()
 	t.Cleanup(func() {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		select {
@@ -433,4 +433,14 @@ func testSupervisorModel(services map[string]*serviceState, order []string) mode
 		earlyExits:  make(map[serviceGeneration]error),
 		maxLogBytes: 1024 * 1024,
 	}
+}
+
+// Exercise the same restart path with a controlled supervisor and generation.
+func restartServiceCmd(ctx context.Context, tracker *operationTracker, key string, cfg serviceConfig, previous *serviceProcess, generation uint64, maxLogBytes int64, exitCh chan processExitMsg) tea.Cmd {
+	m := model{runtimeCtx: ctx, operations: tracker, exitCh: exitCh, maxLogBytes: maxLogBytes}
+	return m.replaceService(&serviceState{config: cfg, process: previous, generation: generation - 1}, true)
+}
+
+func shutdownServices(services map[string]*serviceState, order []string) error {
+	return finishShutdown(beginShutdownServices(services, order, nil))
 }

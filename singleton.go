@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,9 +27,13 @@ func acquireSingletonLock(rootDir string) (func(), error) {
 	lockPath := filepath.Join(lockDir, "stack.pid")
 
 	for {
-		file, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+		file, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o644)
 		if err != nil {
 			return nil, err
+		}
+		if info, err := file.Stat(); err != nil || !unsharedFile(info) {
+			_ = file.Close()
+			return nil, fmt.Errorf("cannot use %s as an unshared lock file", lockPath)
 		}
 		if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
 			// A pre-flock stack binary may still own the PID file. Honor that
@@ -38,11 +43,8 @@ func acquireSingletonLock(rootDir string) (func(), error) {
 			if existingPID > 0 && existingPID != os.Getpid() && isLiveStackProcess(existingPID) {
 				_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
 				_ = file.Close()
-				if !promptTakeover(existingPID) {
-					return nil, fmt.Errorf("another stack is already running (pid %d)", existingPID)
-				}
-				if err := terminateAndWait(existingPID, 10*time.Second); err != nil {
-					return nil, fmt.Errorf("failed to stop existing stack (pid %d): %w", existingPID, err)
+				if err := takeOverStack(existingPID); err != nil {
+					return nil, err
 				}
 				continue
 			}
@@ -96,18 +98,37 @@ func acquireSingletonLock(rootDir string) (func(), error) {
 		if pid <= 0 || !isLiveStackProcess(pid) {
 			return nil, fmt.Errorf("another process holds %s", lockPath)
 		}
-		if !promptTakeover(pid) {
-			return nil, fmt.Errorf("another stack is already running (pid %d)", pid)
-		}
-		if err := terminateAndWait(pid, 10*time.Second); err != nil {
-			return nil, fmt.Errorf("failed to stop existing stack (pid %d): %w", pid, err)
+		if err := takeOverStack(pid); err != nil {
+			return nil, err
 		}
 	}
 }
 
+// Give the old supervisor time to stop each layer of dependencies. Never
+// kill a supervisor halfway through cleanup or signal an unverified PID.
+func takeOverStack(pid int) error {
+	if pid == os.Getpid() || !promptTakeover(pid) {
+		return fmt.Errorf("another stack is already running (pid %d)", pid)
+	}
+	if !isLiveStackProcess(pid) {
+		return fmt.Errorf("stack owner changed while awaiting confirmation, retry startup")
+	}
+	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return err
+	}
+	deadline := time.Now().Add(time.Minute)
+	for time.Now().Before(deadline) {
+		if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return fmt.Errorf("stack pid %d is still shutting down, retry after it exits", pid)
+}
+
 // promptTakeover asks the user whether to kill the existing stack. Defaults to no.
 func promptTakeover(pid int) bool {
-	fmt.Fprintf(os.Stderr, "Another stack is already running (pid %d). Kill it and take over? [y/N] ", pid)
+	fmt.Fprintf(os.Stderr, "Another stack is already running (pid %d). Stop it and take over? [y/N] ", pid)
 	reader := bufio.NewReader(os.Stdin)
 	line, err := reader.ReadString('\n')
 	if err != nil {
@@ -117,37 +138,28 @@ func promptTakeover(pid int) bool {
 	return answer == "y" || answer == "yes"
 }
 
-// terminateAndWait SIGTERMs pid and polls until it exits or timeout, then SIGKILLs.
-func terminateAndWait(pid int, timeout time.Duration) error {
-	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
-		return err
-	}
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
-			return nil
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-		return err
-	}
-	// Brief wait so the OS reaps the process group before we re-bind ports.
-	time.Sleep(500 * time.Millisecond)
-	return nil
-}
-
-// isLiveStackProcess reports whether pid is alive AND is a `stack` binary.
-// Falls back to "alive" if we can't read the process command (defensive, since
-// a false positive only delays a manual override; a false negative would let
-// two stacks fight over services).
 func isLiveStackProcess(pid int) bool {
-	if err := syscall.Kill(pid, 0); err != nil {
+	if pid <= 1 || pid > math.MaxInt32 || syscall.Kill(pid, 0) != nil {
 		return false
 	}
 	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "comm=").Output()
 	if err != nil {
-		return true
+		return false
 	}
-	return strings.HasSuffix(strings.TrimSpace(string(out)), "stack")
+	name := filepath.Base(strings.TrimSpace(string(out)))
+	return name == "stack" || name == "autok-stack"
+}
+
+// The PID lock protects a repository. The directory lock additionally
+// prevents another repository from recovering this session's registry.
+func lockLogDirectory(path string) (*os.File, error) {
+	dir, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = dir.Close()
+		return nil, fmt.Errorf("cannot lock log directory %s: %w", path, err)
+	}
+	return dir, nil
 }

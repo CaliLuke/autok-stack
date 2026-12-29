@@ -6,18 +6,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 )
 
 type composeServiceStatus struct {
-	Service  string `json:"Service"`
-	Name     string `json:"Name"`
-	State    string `json:"State"`
-	Status   string `json:"Status"`
-	Health   string `json:"Health"`
-	ExitCode int    `json:"ExitCode"`
+	Service string          `json:"Service"`
+	Labels  json.RawMessage `json:"Labels"`
+	Name    string          `json:"Name"`
+	State   string          `json:"State"`
+	Status  string          `json:"Status"`
+	Health  string          `json:"Health"`
 }
 
 var composeProjectLocks sync.Map
@@ -69,8 +70,8 @@ func (cfg serviceConfig) isComposeService() bool {
 	return len(cfg.ComposeServices) > 0
 }
 
-func (cfg serviceConfig) composeBaseArgs() []string {
-	return []string{"-f", cfg.ComposeFile}
+func (cfg serviceConfig) composeArgs(action ...string) []string {
+	return slices.Concat([]string{"-f", cfg.ComposeFile}, action, cfg.ComposeServices)
 }
 
 func (cfg serviceConfig) composeCommandContext(ctx context.Context, args ...string) *exec.Cmd {
@@ -78,7 +79,7 @@ func (cfg serviceConfig) composeCommandContext(ctx context.Context, args ...stri
 	if len(command) == 0 {
 		command = []string{"podman", "compose"}
 	}
-	cmd := exec.CommandContext(ctx, command[0], append(command[1:], args...)...)
+	cmd := exec.CommandContext(ctx, command[0], slices.Concat(command[1:], args)...)
 	cmd.Dir = cfg.WorkDir
 	configureHelperProcess(cmd)
 	return cmd
@@ -109,7 +110,7 @@ func startComposeServicesLocked(ctx context.Context, cfg serviceConfig) error {
 	if composeServicesRunning(cfg, statuses) {
 		return nil
 	}
-	args := append(cfg.composeBaseArgs(), append([]string{"up", "-d"}, cfg.ComposeServices...)...)
+	args := cfg.composeArgs("up", "-d")
 	commandCtx, cancel := context.WithTimeout(ctx, composeMutationTimeout)
 	defer cancel()
 	if output, err := cfg.composeCommandContext(commandCtx, args...).CombinedOutput(); err != nil {
@@ -123,23 +124,21 @@ func restartComposeServicesContext(ctx context.Context, cfg serviceConfig) error
 	if err != nil {
 		return err
 	}
-	args := append(cfg.composeBaseArgs(), append([]string{"restart"}, cfg.ComposeServices...)...)
+	defer unlock()
+	args := cfg.composeArgs("restart")
 	commandCtx, cancel := context.WithTimeout(ctx, composeMutationTimeout)
 	output, err := cfg.composeCommandContext(commandCtx, args...).CombinedOutput()
 	cancel()
-	if err == nil {
-		err = startComposeServicesLocked(ctx, cfg)
-	} else {
-		err = fmt.Errorf("restart compose services: %w%s", err, formatCommandOutput(output))
+	if err != nil {
+		return fmt.Errorf("restart compose services: %w%s", err, formatCommandOutput(output))
 	}
-	unlock()
-	return err
+	return startComposeServicesLocked(ctx, cfg)
 }
 
 func readComposeStatusesContext(ctx context.Context, cfg serviceConfig) ([]composeServiceStatus, error) {
 	commandCtx, cancel := context.WithTimeout(ctx, composeStatusTimeout)
 	defer cancel()
-	args := append(cfg.composeBaseArgs(), append([]string{"ps", "--format", "json"}, cfg.ComposeServices...)...)
+	args := cfg.composeArgs("ps", "--all", "--format", "json")
 	cmd := cfg.composeCommandContext(commandCtx, args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -148,8 +147,7 @@ func readComposeStatusesContext(ctx context.Context, cfg serviceConfig) ([]compo
 		return nil, fmt.Errorf("read compose status: %w%s", err, formatCommandOutput(stderr.Bytes()))
 	}
 
-	// Newer Docker Compose emits a JSON array; older versions emit one
-	// JSON object per line (NDJSON). Detect by the first non-whitespace byte.
+	// Compose versions emit either a JSON array or one object per line.
 	trimmed := bytes.TrimSpace(output)
 	if len(trimmed) == 0 {
 		return nil, nil
@@ -160,20 +158,20 @@ func readComposeStatusesContext(ctx context.Context, cfg serviceConfig) ([]compo
 		if err := json.Unmarshal(trimmed, &statuses); err != nil {
 			return nil, fmt.Errorf("parse compose status (array): %w", err)
 		}
-		return statuses, nil
+		return slices.DeleteFunc(statuses, composeOneOff), nil
 	}
 
-	for _, line := range strings.Split(string(trimmed), "\n") {
-		if strings.TrimSpace(line) == "" {
+	for line := range bytes.SplitSeq(trimmed, []byte("\n")) {
+		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
 		var status composeServiceStatus
-		if err := json.Unmarshal([]byte(line), &status); err != nil {
+		if err := json.Unmarshal(line, &status); err != nil {
 			return nil, fmt.Errorf("parse compose status: %w", err)
 		}
 		statuses = append(statuses, status)
 	}
-	return statuses, nil
+	return slices.DeleteFunc(statuses, composeOneOff), nil
 }
 
 // composeServicesRunning reports whether every container is up and not
@@ -196,13 +194,8 @@ func composeServicesReady(cfg serviceConfig, statuses []composeServiceStatus) bo
 // composeServicesFailed reports whether any container has stopped or failed
 // its healthcheck, so waiting longer cannot make it ready.
 func composeServicesFailed(cfg serviceConfig, statuses []composeServiceStatus) bool {
-	byService := make(map[string]composeServiceStatus, len(statuses))
 	for _, status := range statuses {
-		byService[status.Service] = status
-	}
-	for _, service := range cfg.ComposeServices {
-		status, ok := byService[service]
-		if !ok {
+		if !slices.Contains(cfg.ComposeServices, status.Service) {
 			continue
 		}
 		if strings.EqualFold(status.Health, "unhealthy") || strings.EqualFold(status.State, "exited") || strings.EqualFold(status.State, "dead") {
@@ -212,14 +205,22 @@ func composeServicesFailed(cfg serviceConfig, statuses []composeServiceStatus) b
 	return false
 }
 
+// A batched status read can contain unrelated services and multiple replicas
+// per requested service. Every requested service must have a matching row,
+// and every one of its replicas must pass.
 func composeServicesAll(cfg serviceConfig, statuses []composeServiceStatus, healthy func(composeServiceStatus) bool) bool {
-	byService := make(map[string]composeServiceStatus, len(statuses))
-	for _, status := range statuses {
-		byService[status.Service] = status
-	}
 	for _, service := range cfg.ComposeServices {
-		status, ok := byService[service]
-		if !ok || !strings.EqualFold(status.State, "running") || !healthy(status) {
+		found := false
+		for _, status := range statuses {
+			if status.Service != service {
+				continue
+			}
+			found = true
+			if !strings.EqualFold(status.State, "running") || !healthy(status) {
+				return false
+			}
+		}
+		if !found {
 			return false
 		}
 	}
@@ -231,23 +232,28 @@ func composeStatusSummary(cfg serviceConfig, statuses []composeServiceStatus) st
 		return "No compose containers found for this service."
 	}
 
-	byService := make(map[string]composeServiceStatus, len(statuses))
+	byService := make(map[string][]composeServiceStatus, len(statuses))
 	for _, status := range statuses {
-		byService[status.Service] = status
+		byService[status.Service] = append(byService[status.Service], status)
 	}
 
 	lines := make([]string, 0, len(cfg.ComposeServices))
 	for _, service := range cfg.ComposeServices {
-		status, ok := byService[service]
-		if !ok {
+		replicas := byService[service]
+		if len(replicas) == 0 {
 			lines = append(lines, fmt.Sprintf("%-10s missing", service))
-			continue
 		}
-		summary := fmt.Sprintf("%-10s %-7s %s", service, status.State, status.Status)
-		if status.Health != "" {
-			summary += " health=" + status.Health
+		for _, status := range replicas {
+			label := service
+			if len(replicas) > 1 && status.Name != "" {
+				label = status.Name
+			}
+			summary := fmt.Sprintf("%-10s %-7s %s", label, status.State, status.Status)
+			if status.Health != "" {
+				summary += " health=" + status.Health
+			}
+			lines = append(lines, summary)
 		}
-		lines = append(lines, summary)
 	}
 
 	return strings.Join(lines, "\n")
@@ -259,4 +265,24 @@ func formatCommandOutput(output []byte) string {
 		return ""
 	}
 	return ": " + text
+}
+
+// Compose ps --all exposes stopped replicas as well as unrelated one-off
+// jobs created by compose run. Providers encode labels as a string or map.
+func composeOneOff(status composeServiceStatus) bool {
+	const key = "com.docker.compose.oneoff"
+	if len(status.Labels) == 0 {
+		return false
+	}
+	var labels string
+	if json.Unmarshal(status.Labels, &labels) == nil {
+		for label := range strings.SplitSeq(labels, ",") {
+			if strings.EqualFold(strings.TrimSpace(label), key+"=true") {
+				return true
+			}
+		}
+		return false
+	}
+	var fields map[string]string
+	return json.Unmarshal(status.Labels, &fields) == nil && strings.EqualFold(fields[key], "true")
 }

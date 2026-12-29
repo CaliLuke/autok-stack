@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -10,9 +11,7 @@ import (
 
 type shutdownMsg struct{}
 
-type shutdownReadyMsg struct {
-	pendingErr error
-}
+type shutdownReadyMsg struct{}
 
 type shutdownProgressMsg struct {
 	key   string
@@ -23,12 +22,9 @@ type shutdownProgressMsg struct {
 
 type shutdownQuitMsg struct{}
 
-// shutdownServices stops independent consumers concurrently, then proceeds
-// toward their providers one dependency layer at a time. Compose services are
-// intentionally left running across dashboard restarts.
-func shutdownServices(services map[string]*serviceState, order []string) error {
+func finishShutdown(events <-chan shutdownProgressMsg) error {
 	var shutdownErr error
-	for progress := range beginShutdownServices(services, order, nil) {
+	for progress := range events {
 		if progress.done {
 			shutdownErr = progress.err
 		}
@@ -36,35 +32,30 @@ func shutdownServices(services map[string]*serviceState, order []string) error {
 	return shutdownErr
 }
 
-// beginShutdownServices streams lifecycle events while stopping a frozen
-// service snapshot. The unbuffered channel deliberately gives Bubble Tea a
-// render opportunity between transitions instead of racing straight to done.
-func beginShutdownServices(services map[string]*serviceState, order []string, initialErr error) <-chan shutdownProgressMsg {
-	progress := make(chan shutdownProgressMsg)
+// Each row emits at most two events plus a final completion message.
+// Buffer them so a second quit cannot strand cleanup on a UI send.
+func beginShutdownServices(services map[string]*serviceState, order []string, pending map[*serviceProcess]serviceConfig) <-chan shutdownProgressMsg {
+	services, order, handles := shutdownSnapshot(services, order, pending)
+	progress := make(chan shutdownProgressMsg, 2*len(order)+1)
 	go func() {
 		defer close(progress)
-		active := make(map[string]bool)
-		for _, layer := range shutdownServiceLayers(services, order) {
-			for _, key := range layer {
-				active[key] = true
-			}
-		}
 		for _, key := range order {
 			state := services[key]
 			if state == nil || state.inactive {
 				continue
 			}
 			if state.config.isComposeService() {
+				if !state.running {
+					continue
+				}
 				progress <- shutdownProgressMsg{key: key, phase: "kept"}
-			} else if !active[key] {
+			} else if state.process == nil {
 				progress <- shutdownProgressMsg{key: key, phase: "stopped"}
 			}
 		}
 
 		var errs []error
-		if initialErr != nil {
-			errs = append(errs, initialErr)
-		}
+
 		for _, layer := range shutdownServiceLayers(services, order) {
 			for _, key := range layer {
 				progress <- shutdownProgressMsg{key: key, phase: "stopping"}
@@ -77,7 +68,10 @@ func beginShutdownServices(services map[string]*serviceState, order []string, in
 			for _, key := range layer {
 				state := services[key]
 				go func(key string, state *serviceState) {
-					err := state.process.stop()
+					var err error
+					for _, process := range handles[key] {
+						err = errors.Join(err, process.stop())
+					}
 					if err != nil {
 						err = fmt.Errorf("%s: %w", state.config.Name, err)
 					}
@@ -97,16 +91,37 @@ func beginShutdownServices(services map[string]*serviceState, order []string, in
 	return progress
 }
 
-func cloneServiceStates(services map[string]*serviceState) map[string]*serviceState {
-	cloned := make(map[string]*serviceState, len(services))
+// A replacement may still be waiting in Bubble Tea's queue. Stop every
+// generation in the same dependency layer as its visible service, so a
+// pending provider never stops ahead of a visible consumer.
+func shutdownSnapshot(services map[string]*serviceState, order []string, pending map[*serviceProcess]serviceConfig) (map[string]*serviceState, []string, map[string][]*serviceProcess) {
+	rows := make(map[string]*serviceState, len(services))
+	handles := make(map[string][]*serviceProcess)
+	keys := slices.Clone(order)
 	for key, state := range services {
 		if state == nil {
 			continue
 		}
-		copy := *state
-		cloned[key] = &copy
+		row := *state
+		rows[key] = &row
+		if state.process != nil {
+			handles[key] = append(handles[key], state.process)
+		}
 	}
-	return cloned
+	for process, cfg := range pending {
+		row := rows[cfg.Key]
+		if row == nil {
+			row = &serviceState{config: cfg}
+			rows[cfg.Key] = row
+			keys = append(keys, cfg.Key)
+		}
+		if row.process != process {
+			handles[cfg.Key] = append(handles[cfg.Key], process)
+			row.process = process
+		}
+		row.inactive = false
+	}
+	return rows, keys, handles
 }
 
 func prepareShutdownCmd(bootDone <-chan struct{}, operations *operationTracker) tea.Cmd {
@@ -114,11 +129,8 @@ func prepareShutdownCmd(bootDone <-chan struct{}, operations *operationTracker) 
 		if bootDone != nil {
 			<-bootDone
 		}
-		var pendingErr error
-		if operations != nil {
-			pendingErr = operations.waitAndStopPending()
-		}
-		return shutdownReadyMsg{pendingErr: pendingErr}
+		operations.drain()
+		return shutdownReadyMsg{}
 	}
 }
 
@@ -173,30 +185,30 @@ func shutdownServiceLayers(services map[string]*serviceState, order []string) []
 	return layers
 }
 
-func (m model) requestShutdown(interrupted bool) (tea.Model, tea.Cmd) {
+func (m *model) requestShutdown(interrupted bool) tea.Cmd {
 	if m.shuttingDown {
 		// A second quit request is the escape hatch if terminal teardown itself is
 		// more important than watching the remaining cleanup. main retains an
 		// idempotent shutdown fallback after Bubble Tea returns.
-		return m, tea.Quit
+		return tea.Quit
 	}
+	m.showingInfo, m.selectingText, m.selectionView, m.linkError = false, false, "", ""
 	m.shuttingDown = true
 	m.interrupted = interrupted
 	m.shutdownPhase = "draining in-flight work"
 	if m.cancel != nil {
 		m.cancel()
 	}
-	return m, prepareShutdownCmd(m.bootDone, m.operations)
+	return prepareShutdownCmd(m.bootDone, m.operations)
 }
 
-func (m *model) beginVisibleShutdown(pendingErr error) tea.Cmd {
+func (m *model) beginVisibleShutdown() tea.Cmd {
 	if m.shutdownStart {
 		return nil
 	}
 	m.shutdownStart = true
 	m.shutdownPhase = "stopping services"
-	snapshot := cloneServiceStates(m.services)
-	m.shutdownCh = beginShutdownServices(snapshot, append([]string(nil), m.order...), pendingErr)
+	m.shutdownCh = beginShutdownServices(m.services, m.order, m.operations.snapshot())
 	return waitForShutdownProgressCmd(m.shutdownCh)
 }
 
@@ -230,4 +242,18 @@ func (m *model) applyShutdownProgress(msg shutdownProgressMsg) {
 			state.stoppedAt = time.Now()
 		}
 	}
+}
+
+func (m *model) handleShutdownProgress(msg shutdownProgressMsg) tea.Cmd {
+	if msg.done {
+		m.shutdownErr = msg.err
+		if m.shutdownErr != nil {
+			m.shutdownPhase = "shutdown errors"
+			return shutdownQuitCmd(900 * time.Millisecond)
+		}
+		m.shutdownPhase = "shutdown complete"
+		return shutdownQuitCmd(400 * time.Millisecond)
+	}
+	m.applyShutdownProgress(msg)
+	return waitForShutdownProgressCmd(m.shutdownCh)
 }

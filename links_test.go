@@ -146,3 +146,42 @@ func TestBrowserURLPreservesPathsAndNormalizesWildcardHosts(t *testing.T) {
 		}
 	}
 }
+
+func TestLinksOnlyMatchTheirOwnVisibleLogRow(t *testing.T) {
+	const target = "http://a.test/"
+	t.Run("service name", func(t *testing.T) {
+		m := mouseTestModel(t, 100, 28)
+		m.services[m.order[1]].config.Name = target
+		m.selectedState().lastLogTail = target + strings.Repeat("\nlater", 40)
+		x, y := visibleURLCell(t, m, target)
+		if _, cmd := m.Update(keyRune('o')); cmd != nil {
+			t.Fatal("shortcut opened a service name")
+		}
+		updated, cmd := m.Update(tea.MouseMsg{X: x, Y: y, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+		if cmd != nil || updated.(model).selected != 1 {
+			t.Fatal("URL in service name intercepted row selection")
+		}
+	})
+	t.Run("compact clipped prefix", func(t *testing.T) {
+		m := mouseTestModel(t, len(target), 10)
+		m.selectedState().lastLogTail = target + "\n" + target + "longer"
+		visibleURLCell(t, m, target)
+		if _, cmd := m.Update(keyRune('o')); cmd != nil {
+			t.Fatal("shortcut opened a clipped prefix matching a hidden URL")
+		}
+	})
+	t.Run("footer error affects visible rows", func(t *testing.T) {
+		m := mouseTestModel(t, 100, 28)
+		m.selectedState().lastLogTail = target + strings.Repeat("\n"+target, 40)
+		rows := strings.Count(m.View(), target)
+		m.selectedState().lastLogTail = target + strings.Repeat("\nlater", rows-1)
+		visibleURLCell(t, m, target)
+		m.linkError = "could not open link"
+		if strings.Contains(m.View(), target) {
+			t.Fatal("expected URL to have scrolled out")
+		}
+		if _, cmd := m.Update(keyRune('o')); cmd != nil {
+			t.Fatal("shortcut opened a URL hidden by the error footer")
+		}
+	})
+}

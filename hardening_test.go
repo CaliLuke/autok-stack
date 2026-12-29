@@ -135,7 +135,11 @@ func TestCappedLogWriterFollowsExternalChanges(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer w.Close()
+			defer func() {
+				if err := w.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
 			if _, err := w.Write([]byte(tc.first)); err != nil {
 				t.Fatal(err)
 			}
@@ -162,7 +166,11 @@ func TestCappedLogWriterKeepsSupervisorEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer w.Close()
+	defer func() {
+		if err := w.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	if _, err := w.Write([]byte("first\n")); err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +281,11 @@ func TestComposeReadinessDeadline(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer listener.Close()
+			defer func() {
+				if err := listener.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
 			cfg.Ports = []string{strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)}
 			cfg.ReadinessTimeout = time.Second
 			started := time.Now()
@@ -352,8 +364,8 @@ func TestPortReclaimLeavesSiblingService(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Reap promptly: macOS reports EPERM for a group holding only a zombie.
-	reaped := make(chan error, 1)
-	go func() { reaped <- sibling.Wait() }()
+	reaped := make(chan struct{})
+	go func() { _ = sibling.Wait(); close(reaped) }()
 	t.Cleanup(func() {
 		_ = syscall.Kill(-sibling.Process.Pid, syscall.SIGKILL)
 		<-reaped

@@ -19,7 +19,7 @@ func TestWaitForReadinessRequiresEveryDeclaredPort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer first.Close()
+	defer func() { _ = first.Close() }()
 	second, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -29,13 +29,13 @@ func TestWaitForReadinessRequiresEveryDeclaredPort(t *testing.T) {
 		fmt.Sprint(first.Addr().(*net.TCPAddr).Port),
 		fmt.Sprint(second.Addr().(*net.TCPAddr).Port),
 	}
-	if err := waitForReadiness(serviceConfig{Ports: ports, ReadinessTimeout: time.Second}); err != nil {
+	if err := waitForServiceReadiness(context.Background(), serviceConfig{Ports: ports, ReadinessTimeout: time.Second}); err != nil {
 		t.Fatal(err)
 	}
 	if err := second.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := waitForReadiness(serviceConfig{Ports: ports, ReadinessTimeout: 50 * time.Millisecond}); err == nil {
+	if err := waitForServiceReadiness(context.Background(), serviceConfig{Ports: ports, ReadinessTimeout: 50 * time.Millisecond}); err == nil {
 		t.Fatal("expected readiness to fail when one declared port is closed")
 	}
 }
@@ -47,7 +47,7 @@ func TestWaitForReadinessUsesReadyURL(t *testing.T) {
 	defer server.Close()
 
 	cfg := serviceConfig{ReadyURL: server.URL, ReadinessTimeout: time.Second}
-	if err := waitForReadiness(cfg); err != nil {
+	if err := waitForServiceReadiness(context.Background(), cfg); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -59,7 +59,7 @@ func TestWaitForReadinessRejectsUnhealthyURL(t *testing.T) {
 	defer server.Close()
 
 	cfg := serviceConfig{ReadyURL: server.URL, ReadinessTimeout: 50 * time.Millisecond}
-	if err := waitForReadiness(cfg); err == nil {
+	if err := waitForServiceReadiness(context.Background(), cfg); err == nil {
 		t.Fatal("expected readiness failure")
 	}
 }
@@ -70,7 +70,7 @@ func TestCheckHealthURLRequiresOK(t *testing.T) {
 	}))
 	defer server.Close()
 
-	if err := checkHealthURL(server.URL); err == nil {
+	if err := checkHealthURLContext(context.Background(), server.URL); err == nil {
 		t.Fatal("expected liveness failure")
 	}
 }
@@ -178,8 +178,14 @@ func TestComposeReadinessFailureMarksServiceUnavailable(t *testing.T) {
 	}}
 	m := testSupervisorModel(map[string]*serviceState{"db": state}, []string{"db"})
 	message := healthCheckCmd(m.runtimeCtx, m.operations, m.services)().(healthCheckMsg)
-	updated, _ := m.Update(message)
-	state = updated.(model).services["db"]
+	for i := 1; i <= 3; i++ {
+		updated, _ := m.Update(message)
+		m = updated.(model)
+		if i < 3 && !state.running {
+			t.Fatalf("compose marked down after %d failures", i)
+		}
+	}
+	state = m.services["db"]
 	if state.exitErr == nil || state.running {
 		t.Fatalf("unready compose state was not preserved: running=%v err=%v", state.running, state.exitErr)
 	}
@@ -318,7 +324,11 @@ func TestCapLogFileUsesHysteresis(t *testing.T) {
 	if err := os.WriteFile(path, []byte(strings.Repeat("x", 200)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := capLogFile(path, 100); err != nil {
+	writer, err := openCappedLogWriter(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(path)
@@ -353,5 +363,64 @@ func TestCappedLogWriterRetainsRecentOutputWithoutExceedingCap(t *testing.T) {
 	}
 	if !strings.HasSuffix(string(content), strings.Repeat("c", 20)) {
 		t.Fatalf("recent output was not retained: %q", content)
+	}
+}
+
+func TestReadinessRejectsLateSuccess(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(300 * time.Millisecond):
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer server.Close()
+	cfg := serviceConfig{Key: "slow", ReadyURL: server.URL, ReadinessTimeout: 50 * time.Millisecond}
+	if err := waitForServiceReadiness(context.Background(), cfg); err == nil {
+		t.Fatal("accepted a successful response after the deadline")
+	}
+}
+
+func TestComposeProbeSharesReadinessDeadline(t *testing.T) {
+	stub := filepath.Join(t.TempDir(), "compose")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\nsleep 2\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := serviceConfig{Key: "db", ComposeCommand: []string{stub}, ComposeServices: []string{"db"}, ReadinessTimeout: 50 * time.Millisecond}
+	started := time.Now()
+	if err := waitForServiceReadiness(context.Background(), cfg); err == nil {
+		t.Fatal("hung compose command passed readiness")
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("50ms readiness budget took %s", elapsed)
+	}
+}
+
+func TestComposeChecksEveryReplica(t *testing.T) {
+	cfg := serviceConfig{ComposeServices: []string{"api"}}
+	statuses := []composeServiceStatus{
+		{Name: "api-1", Service: "api", State: "running", Health: "unhealthy"},
+		{Name: "api-2", Service: "api", State: "running", Health: "healthy"},
+		{Name: "db-1", Service: "db", State: "exited"},
+	}
+	if composeServicesRunning(cfg, statuses) || composeServicesReady(cfg, statuses) || !composeServicesFailed(cfg, statuses) {
+		t.Fatal("healthy replica masked an unhealthy replica")
+	}
+	summary := composeStatusSummary(cfg, statuses)
+	if !strings.Contains(summary, "api-1") || !strings.Contains(summary, "api-2") || strings.Contains(summary, "db-1") {
+		t.Fatalf("unexpected status summary: %s", summary)
+	}
+	statuses[0].Health = "healthy"
+	if !composeServicesReady(cfg, statuses) || composeServicesFailed(cfg, statuses) {
+		t.Fatal("unrelated service affected readiness")
+	}
+}
+
+func TestComposeCommandPreservesSharedArgumentStorage(t *testing.T) {
+	storage := []string{"sh", "-c", "sentinel"}
+	cfg := serviceConfig{ComposeCommand: storage[:2]}
+	cfg.composeCommandContext(context.Background(), "ps")
+	if storage[2] != "sentinel" {
+		t.Fatal("compose invocation modified the shared command backing array")
 	}
 }
